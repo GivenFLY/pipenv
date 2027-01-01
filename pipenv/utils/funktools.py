@@ -209,10 +209,17 @@ def _get_powershell_path():
         if powershell_path:
             return str(powershell_path)
 
-    # Fall back to using the 'where' command
+    # Fall back to using the 'where' command; where.exe emits the OEM code
+    # page on localized Windows, so decode with the OS locale encoding and
+    # replace undecodable bytes rather than crashing on legacy code pages.
     try:
         powershell_result = subprocess.run(
-            ["where", "powershell"], check=False, capture_output=True, text=True
+            ["where", "powershell"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding=locale.getencoding(),
+            errors="replace",
         )
 
         if powershell_result.stdout:
@@ -373,14 +380,16 @@ def set_write_bit(fn: str | Path) -> None:
                 # see: https://stackoverflow.com/questions/37506535/how-to-get-the-system-default-encoding-in-python-2-x
                 # I investigated these way by using Shift-JIS Windows.
                 # >>> import locale
-                # >>> locale.getpreferredencoding()
+                # >>> locale.getencoding()
                 # "cp932" (Shift-JIS)
+                # (getencoding() ignores UTF-8 mode; getpreferredencoding()
+                # returns UTF-8 under PEP 686, which misdecodes icacls output)
                 # >>> import sys
                 # >>> sys.getdefaultencoding()
                 # "utf-8"
                 # >>> sys.stdout.encoding
                 # "UTF8"
-                encoding=locale.getpreferredencoding(),
+                encoding=locale.getencoding(),
                 check=False,
             )
             if not c.stderr and c.returncode == 0:

@@ -1,4 +1,5 @@
 import contextlib
+import locale
 import os
 import re
 import shutil
@@ -793,7 +794,16 @@ def find_python_from_py_launcher(version):
 
     try:
         # Run py --list-paths to get all installed Python versions
-        c = subprocess_run(["py", "--list-paths"], capture_output=True, text=True)
+        # The py launcher emits the OEM code page on localized Windows,
+        # so decode with the OS locale encoding and replace undecodable
+        # bytes rather than crashing (the caller swallows exceptions).
+        c = subprocess_run(
+            ["py", "--list-paths"],
+            capture_output=True,
+            text=True,
+            encoding=locale.getencoding(),
+            errors="replace",
+        )
         if c.returncode != 0:
             return None
 
