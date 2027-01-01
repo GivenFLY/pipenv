@@ -1,0 +1,203 @@
+name: Locale Encoding
+
+# CI coverage for pipenv under a non-UTF-8 locale (T3.3).
+#
+# Two jobs, intentionally not a matrix:
+#
+#   locale-linux  : real legacy locale (en_US.ISO-8859-1) with PEP 538
+#                   coercion and UTF-8 mode disabled. Plain LC_ALL=C is NOT
+#                   sufficient here: PEP 538 coerces it to C.UTF-8, which is
+#                   why PYTHONCOERCECLOCALE=0 is required.
+#   locale-windows: the hosted runner's system code page (typically cp1252)
+#                   with UTF-8 mode disabled via PYTHONUTF8=0.
+#
+# Both jobs assert the active encoding BEFORE exercising pipenv, so a
+# silently coerced or reconfigured locale fails loudly instead of going
+# green. Both then run:
+#   1. tests/unit/test_encoding_audit.py — the revert-sensitive regression
+#      tests for the T3.2 fixes. They monkeypatch os.name='nt' and
+#      simulate legacy code pages, so they fail cross-platform when the
+#      T3.2 decode fixes are reverted (verified locally: reverting
+#      1d180a00e makes 2 fail under the legacy locale, 3 fail under UTF-8).
+#   2. an end-to-end install / lock / sync / run / uninstall / remove
+#      smoke test from a project directory whose path contains spaces
+#      (Linux) or spaces and CJK characters (Windows).
+#
+# Known limitations (verified locally, see i18n-plan.md T3.3 log):
+#   * PYTHONIOENCODING=utf-8 is set for both jobs because pipenv's rich
+#     console crashes with UnicodeEncodeError (e.g. \u2714 CHECK MARK)
+#     when its stdout cannot encode the glyph (latin-1/cp1252). This is a
+#     separate, unfixed upstream bug (T3.3 follow-up), not part of T3.2.
+#     It does not mask the locale gate: locale.getpreferredencoding()
+#     still reports the legacy locale.
+#   * The Linux job deliberately uses an ASCII-only project path (with
+#     spaces): under LC_ALL=en_US.ISO-8859-1 the filesystem encoding is
+#     iso8859-1, and pipenv fails with "RuntimeError: location not
+#     created nor specified" for a CJK project directory (it builds the
+#     venv path from a UTF-8-decoded string that cannot be encoded back
+#     to iso8859-1). Also a separate unfixed upstream bug. The Windows job
+#     uses the CJK path, where the filesystem encoding is always UTF-8.
+#   * The T3.2 fixes are Windows-specific (py launcher via subprocess_run,
+#     "where powershell", icacls). The end-to-end smoke on Linux exercises
+#     the locale end to end but does NOT exercise those code paths; the
+#     audit tests (1) are the deterministic revert detector on Linux.
+#     On Windows the smoke may catch a revert only when the code page is
+#     genuinely non-UTF-8 and pipenv exercises those children; the audit
+#     tests remain the reliable detector there as well.
+#
+# LC_ALL / PYTHONUTF8 / PYTHONCOERCECLOCALE are deliberately NOT folded
+# into PYTHONIOENCODING: the gate below reads the locale, not stdio.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".gitignore"
+      - ".gitmodules"
+      - "*.ini"
+      - "*.md"
+      - "**/*.txt"
+      - "examples/**"
+      - "news/**"
+  pull_request:
+    paths-ignore:
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".gitignore"
+      - ".gitmodules"
+      - "*.ini"
+      - "*.md"
+      - "**/*.txt"
+      - "examples/**"
+      - "news/**"
+
+permissions:
+  contents: read # to fetch code (actions/checkout)
+
+jobs:
+  locale-linux:
+    name: Linux / ISO-8859-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LC_ALL: en_US.ISO-8859-1
+      PYTHONUTF8: "0"
+      PYTHONCOERCECLOCALE: "0"
+      # See the header comment: pipenv crashes printing non-latin-1 glyphs
+      # to a legacy-encoded stdout (unfixed upstream). The locale itself
+      # stays ISO-8859-1; only the stdio transport is UTF-8.
+      PYTHONIOENCODING: "utf-8"
+      PIPENV_NOSPIN: "1"
+      CI: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the ISO-8859-1 locale
+        run: |
+          set -e
+          sudo localedef -i en_US -f ISO-8859-1 /usr/lib/locale/en_US.ISO-8859-1
+          locale -a | grep -i iso-8859-1
+      - name: Assert the active encoding is NOT UTF-8
+        run: |
+          python - <<'EOF'
+          import locale
+          import sys
+          enc = locale.getpreferredencoding(False)
+          print("preferred encoding:", enc)
+          print("utf8_mode:", sys.flags.utf8_mode)
+          assert "utf" not in enc.lower(), (
+              f"expected a non-UTF-8 locale, got {enc!r} — "
+              "is LC_ALL=en_US.ISO-8859-1 really in effect?"
+          )
+          assert sys.flags.utf8_mode == 0, "UTF-8 mode must be disabled (PYTHONUTF8=0)"
+          EOF
+      - name: Install pipenv from this checkout
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[tests]" pytest-cov
+      - name: Revert-sensitive audit tests (T3.2 regression)
+        run: python -m pytest tests/unit/test_encoding_audit.py -v
+      - name: Create project directory with spaces
+        # No CJK here: the filesystem encoding under LC_ALL=ISO-8859-1 is
+        # iso8859-1, and pipenv cannot address a CJK project path in that
+        # locale (separate unfixed upstream bug; see header comment).
+        run: |
+          PROJ="$RUNNER_TEMP/pipenv smoke test"
+          python -c 'import os, sys; os.makedirs(sys.argv[1], exist_ok=True); print("created:", sys.argv[1])' "$PROJ"
+          echo "PROJ_DIR=$PROJ" >> "$GITHUB_ENV"
+      - name: Exercise install / lock / sync / run / remove under the legacy locale
+        run: |
+          set -e
+          cd "$PROJ_DIR"
+          printf '[packages]\nsix = "*"\n' > Pipfile
+          pipenv install
+          pipenv lock
+          pipenv sync
+          pipenv run python -c "import six; print('six', six.__version__)"
+          pipenv uninstall six
+          pipenv remove
+
+  locale-windows:
+    name: Windows / cp1252 (system code page)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "0"
+      # See the header comment: pipenv crashes printing non-latin-1 glyphs
+      # to a cp1252 stdout (unfixed upstream). The code page itself stays
+      # cp1252; only the stdio transport is UTF-8.
+      PYTHONIOENCODING: "utf-8"
+      PIPENV_NOSPIN: "1"
+      CI: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Assert the active encoding is NOT UTF-8
+        run: |
+          python - <<'EOF'
+          import locale
+          import sys
+          enc = locale.getpreferredencoding(False)
+          print("preferred encoding:", enc)
+          print("utf8_mode:", sys.flags.utf8_mode)
+          assert "utf" not in enc.lower(), (
+              f"expected a non-UTF-8 system code page, got {enc!r} — "
+              "the runner image may now default to UTF-8; fail loudly rather than go green"
+          )
+          assert sys.flags.utf8_mode == 0, "UTF-8 mode must be disabled (PYTHONUTF8=0)"
+          EOF
+      - name: Install pipenv from this checkout
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[tests]" pytest-cov
+      - name: Revert-sensitive audit tests (T3.2 regression)
+        run: python -m pytest tests/unit/test_encoding_audit.py -v
+      - name: Create project directory with spaces and CJK characters
+        # Windows filesystem encoding is UTF-8, so CJK paths work; only
+        # the (cp1252) stdio needed PYTHONIOENCODING=utf-8.
+        run: |
+          PROJ="$RUNNER_TEMP/pipenv 项目 测试"
+          python -c 'import os, sys; os.makedirs(sys.argv[1], exist_ok=True); print("created dir")' "$PROJ"
+          echo "PROJ_DIR=$PROJ" >> "$GITHUB_ENV"
+      - name: Exercise install / lock / sync / run / remove under the legacy code page
+        run: |
+          set -e
+          cd "$PROJ_DIR"
+          printf '[packages]\nsix = "*"\n' > Pipfile
+          pipenv install
+          pipenv lock
+          pipenv sync
+          pipenv run python -c "import six; print('six', six.__version__)"
+          pipenv uninstall six
+          pipenv remove
