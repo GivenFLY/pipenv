@@ -1,0 +1,2 @@
+``pipenv update --outdated`` no longer ends its list of pinned packages with ``All packages are up to date!``,
+and shows their versions as ``1.16.0`` instead of ``<Version('1.16.0')>``.

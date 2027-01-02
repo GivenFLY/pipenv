@@ -125,8 +125,8 @@ def do_outdated(project, pypi_mirror=None, pre=False, clear=False):
                 )
     for package, old_version, new_version in set(outdated).union(set(skipped)):
         console.print(
-            f"Package {package!r} out-of-date: {old_version!r} installed, {new_version!r} available."
+            f"Package {package!r} out-of-date: {str(old_version)!r} installed, {str(new_version)!r} available."
         )
-    if not outdated:
+    if not outdated and not skipped:
         console.print("All packages are up to date!", style="green bold")
     sys.exit(bool(outdated))

@@ -86,6 +86,31 @@ def test_package_with_local_version_is_up_to_date():
     assert "up to date" in console.print.call_args.args[0]
 
 
+def test_package_held_back_by_its_pin_is_reported_as_out_of_date():
+    project = mock.MagicMock()
+    project.environment.get_installed_packages.return_value = [
+        SimpleNamespace(name="six", version="1.16.0")
+    ]
+    project.environment.get_outdated_packages.return_value = [
+        SimpleNamespace(name="six", version="1.16.0", latest_version=Version("1.17.0"))
+    ]
+    project.environment.reverse_dependencies.return_value = {}
+    project.pipfile.get_package_categories.return_value = ["default"]
+    lockfile = {"default": {"six": {"version": "==1.16.0"}}}
+
+    with (
+        mock.patch("pipenv.routines.outdated.do_lock", return_value=lockfile),
+        mock.patch("pipenv.routines.outdated.console") as console,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            do_outdated(project)
+
+    assert not exc_info.value.code
+    assert [call.args[0] for call in console.print.call_args_list] == [
+        "Package 'six' out-of-date: '1.16.0' installed, '1.17.0' available."
+    ]
+
+
 def test_outdated_uses_direct_parents_without_rendering_paths():
     from pipenv.environment import Environment
     from pipenv.utils.dependency_tree import PackageDAG
