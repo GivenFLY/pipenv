@@ -29,6 +29,7 @@ The parent-side machine under test is:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -587,6 +588,59 @@ class TestResponseDispatch:
                 project=project,
                 st=st,
             )
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "conflict", "malformed", "crash", "interrupt"]
+)
+def test_request_and_response_files_are_deleted(tmp_path, monkeypatch, outcome):
+    """The request contains the credentials of the sources."""
+    request = ResolverRequest(
+        schema_version=SCHEMA_VERSION,
+        category="default",
+        packages=PackageSpecs(specs={"foo": "foo"}),
+        options=ResolverOptions(),
+        sources=(
+            Source(
+                name="private", url="https://user:secret@example.org", verify_ssl=True
+            ),
+        ),
+    )
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(resolver_mod.tempfile, "tempdir", str(temp_dir))
+
+    def fake_resolve(cmd, st, project, **_kwargs):
+        request_path, response_path = Path(cmd[-3]), Path(cmd[-1])
+        assert "secret" in request_path.read_text()
+        assert set(temp_dir.iterdir()) == {request_path, response_path}
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        if outcome == "success":
+            response_path.write_text(json.dumps(_success_response_dict()))
+        elif outcome == "conflict":
+            response_path.write_text(json.dumps(_resolution_error_response_dict()))
+        elif outcome == "malformed":
+            response_path.write_text("{")
+        return subprocess.CompletedProcess(cmd, outcome == "crash", "", "")
+
+    monkeypatch.setattr(resolver_mod, "resolve", fake_resolve)
+    expected = {
+        "success": contextlib.nullcontext(),
+        "conflict": pytest.raises(ResolutionFailure),
+        "malformed": pytest.raises(RuntimeError, match="Malformed resolver response"),
+        "crash": pytest.raises(RuntimeError, match="crashed"),
+        "interrupt": pytest.raises(KeyboardInterrupt),
+    }
+    with expected[outcome]:
+        resolver_mod._run_resolver_subprocess(
+            request=request,
+            python_executable="/usr/bin/python3",
+            project=_stub_project(tmp_path),
+            st=SimpleNamespace(console=mock.MagicMock()),
+        )
+
+    assert not list(temp_dir.iterdir())
 
 
 def test_locking_failed_output_is_not_parsed_as_rich_markup(tmp_path, monkeypatch):
