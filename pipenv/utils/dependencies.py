@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ast
 import configparser
+import lzma
 import os
 import re
 import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -1444,6 +1446,7 @@ def _source_package_name(path, package, allow_build):
 
     link = package.link
     source = Path(path)
+    filename = source.name.lower()  # Like pip, accept suffixes such as ".TGZ".
     subdirectory = unquote(link.subdirectory_fragment or "")
     try:
         if source.is_dir():
@@ -1453,11 +1456,11 @@ def _source_package_name(path, package, allow_build):
                 if not source.resolve().is_relative_to(root) or not source.is_dir():
                     raise DirectRefError(f"invalid subdirectory {subdirectory!r}")
             name = find_package_name_from_directory(str(source))
-        elif path.endswith(".whl"):
+        elif filename.endswith(".whl"):
             return find_package_name_from_zipfile(path)
-        elif path.endswith(".zip"):
+        elif filename.endswith(".zip"):
             name = find_package_name_from_zipfile(path, subdirectory)
-        elif path.endswith((".tar.gz", ".tar.bz2", ".tgz", ".tar", ".tar.xz")):
+        elif filename.endswith((".tar.gz", ".tar.bz2", ".tgz", ".tar", ".tar.xz")):
             name = find_package_name_from_tarball(path, subdirectory)
         else:
             return None
@@ -1467,9 +1470,13 @@ def _source_package_name(path, package, allow_build):
     except (
         DirectRefError,
         MetadataFetchError,
+        EOFError,
         OSError,
+        UnicodeDecodeError,
+        lzma.LZMAError,
         tarfile.TarError,
         zipfile.BadZipFile,
+        zlib.error,
     ) as exc:
         url = _display_url(link)
         fragments = [

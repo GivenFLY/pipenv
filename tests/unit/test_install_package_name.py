@@ -1,12 +1,15 @@
 """An install may ask the build backend for a missing Pipfile key (#7248)."""
 
+import io
 import tarfile
+import zipfile
 from types import SimpleNamespace
 
 import pytest
 
 from pipenv.project import Project
 from pipenv.utils.dependencies import (
+    PackageNameError,
     determine_package_name,
     expansive_install_req_from_line,
 )
@@ -80,3 +83,53 @@ def test_lookup_does_not_run_build_hooks(project, tmp_path, monkeypatch):
     assert project.pipfile.add_package(line, line)[2] == "actual"
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "actual"\n')
     assert project.pipfile.add_package(".", ".")[2] == "actual"
+
+
+@pytest.mark.parametrize("suffix", ["TGZ", "Tar.Gz", "TAR.XZ", "ZIP"])
+def test_archive_suffix_ignores_case(tmp_path, monkeypatch, suffix):
+    monkeypatch.chdir(tmp_path)
+    content = b'[project]\nname = "actual"\n'
+    if suffix == "ZIP":
+        with zipfile.ZipFile("Dep.ZIP", "w") as archive:
+            archive.writestr("dep/pyproject.toml", content)
+    else:
+        mode = "w:xz" if suffix == "TAR.XZ" else "w:gz"
+        with tarfile.open(f"Dep.{suffix}", mode) as archive:
+            info = tarfile.TarInfo("dep/pyproject.toml")
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    package, _ = expansive_install_req_from_line(f"./Dep.{suffix}")
+    assert determine_package_name(package) == "actual"
+
+
+@pytest.mark.parametrize("suffix", ["tar.gz", "tar.xz"])
+def test_truncated_archive_reports_name_error(tmp_path, monkeypatch, suffix):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / f"dep.{suffix}"
+    with tarfile.open(path, f"w:{suffix[4:]}") as archive:
+        archive.addfile(tarfile.TarInfo("dep/pyproject.toml"))
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+    package, _ = expansive_install_req_from_line(f"./dep.{suffix}")
+    with pytest.raises(PackageNameError, match="Name it explicitly"):
+        determine_package_name(package)
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_DEFLATED, zipfile.ZIP_LZMA])
+def test_corrupt_archive_reports_name_error(tmp_path, monkeypatch, compression):
+    monkeypatch.chdir(tmp_path)
+    name = "dep/pyproject.toml"
+    path = tmp_path / "dep.zip"
+    with zipfile.ZipFile(path, "w", compression) as archive:
+        archive.writestr(name, '[project]\nname = "actual"\n')
+        size = archive.getinfo(name).compress_size
+    data = bytearray(path.read_bytes())
+    start = 30 + len(name)  # The local file header precedes the member's data.
+    if compression == zipfile.ZIP_LZMA:
+        start += 9  # Keep the LZMA properties valid.
+        size -= 9
+    data[start : start + size] = b"\xff" * size
+    path.write_bytes(data)
+    package, _ = expansive_install_req_from_line("./dep.zip")
+    with pytest.raises(PackageNameError, match="Name it explicitly"):
+        determine_package_name(package)

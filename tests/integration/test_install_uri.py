@@ -1,3 +1,4 @@
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -386,27 +387,41 @@ def test_vcs_can_use_markers(pipenv_instance_file_pypi, monkeypatch, backend, ac
 
 
 @pytest.mark.install
-def test_failed_name_discovery(pipenv_instance_file_pypi):
+@pytest.mark.parametrize("failure", ["backend", "encoding", "truncated"])
+def test_failed_name_discovery(pipenv_instance_file_pypi, failure):
     with pipenv_instance_file_pypi() as p:
         dep = Path(p.path) / "dep"
         dep.mkdir()
-        (dep / "pyproject.toml").write_text(
-            '[build-system]\nrequires = []\nbuild-backend = "local"\nbackend-path = ["."]\n'
-        )
-        (dep / "local.py").write_text(
-            "def get_requires_for_build_wheel(config_settings=None):\n"
-            '    raise RuntimeError("no metadata")\n'
-        )
+        target = "./dep"
+        if failure == "backend":
+            (dep / "pyproject.toml").write_text(
+                "[build-system]\nrequires = []\n"
+                'build-backend = "local"\nbackend-path = ["."]\n'
+            )
+            (dep / "local.py").write_text(
+                "def get_requires_for_build_wheel(config_settings=None):\n"
+                '    raise RuntimeError("no metadata")\n'
+            )
+        elif failure == "encoding":
+            (dep / "pyproject.toml").write_bytes(b"# \xff\n")
+        else:
+            (dep / "pyproject.toml").write_text('[project]\nname = "dep"\n')
+            target = "./short.tar.gz"
+            archive = Path(p.path) / "short.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(dep, arcname="dep")
+            archive.write_bytes(archive.read_bytes()[:15])
         pipfile = Path(p.pipfile_path)
         original = b"[packages]\n"
         pipfile.write_bytes(original)
 
-        result = p.pipenv("install ./dep")
+        result = p.pipenv(f"install {target}")
 
         assert result.returncode == 1
         output = result.stdout + result.stderr
-        assert "Could not determine the package name of ./dep" in output
-        assert "Name it explicitly:" in output
+        assert output.count("Could not determine the package name of") == 1
+        assert f"Could not determine the package name of {target}" in output
+        assert output.count("Name it explicitly:") == 1
         assert "Traceback" not in output
         assert "Installation Succeeded" not in output
         assert pipfile.read_bytes() == original
