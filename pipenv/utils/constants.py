@@ -40,14 +40,6 @@ VCS_SCHEMES = [
 ]
 REMOTE_SCHEMES = REMOTE_FILE_SCHEMES + VCS_SCHEMES
 
-RELEVANT_PROJECT_FILES = (
-    "METADATA",
-    "PKG-INFO",
-    "setup.py",
-    "setup.cfg",
-    "pyproject.toml",
-)
-
 INSTALLABLE_EXTENSIONS = (".whl", ".zip", ".tar", ".tar.gz", ".tgz")
 
 

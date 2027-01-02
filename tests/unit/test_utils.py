@@ -958,8 +958,8 @@ twine = "*"
         assert result == "mypackage"
 
     @pytest.mark.utils
-    def test_find_package_name_from_directory_finds_egg_info_metadata(self, tmp_path):
-        """Test that find_package_name_from_directory can find package name from .egg-info."""
+    def test_find_package_name_from_directory_ignores_egg_info(self, tmp_path):
+        """An .egg-info can be from before the project was renamed."""
         # Create a package directory structure
         package_dir = tmp_path / "mypackage"
         package_dir.mkdir()
@@ -971,7 +971,7 @@ twine = "*"
         pkg_info.write_text("Metadata-Version: 1.0\nName: mypackage\nVersion: 1.0\n")
 
         result = dependencies.find_package_name_from_directory(str(package_dir))
-        assert result == "mypackage"
+        assert result is None
 
     @pytest.mark.utils
     @pytest.mark.parametrize(

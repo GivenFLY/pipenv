@@ -46,8 +46,9 @@ def _write_archive(path, files):
         ({"setup.py": "setup(name='mypkg')\n"}, "mypkg"),
         ({"setup.cfg": "[metadata]\nname = mypkg\n"}, "mypkg"),
         ({"PKG-INFO": "Name: mypkg\n"}, "mypkg"),
-        ({"mypkg.egg-info/PKG-INFO": "Name: mypkg\n"}, "mypkg"),
-        ({"src/mypkg.egg-info/PKG-INFO": "Name: mypkg\n"}, "mypkg"),
+        # This metadata can be from before the project was renamed.
+        ({"mypkg.egg-info/PKG-INFO": "Name: mypkg\n"}, None),
+        ({"src/mypkg.egg-info/PKG-INFO": "Name: mypkg\n"}, None),
         ({"src/old.egg-info/PKG-INFO": "Name: old\n", **_PYPROJECT}, "mypkg"),
         # No name in the root: a nested project's name is not a substitute.
         ({"setup.py": "setup(name=read_name())\n"}, None),

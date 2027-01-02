@@ -24,7 +24,6 @@ from pipenv.utils.dependencies import (
     get_default_pins,
     install_req_from_pipfile,
     parse_metadata_file,
-    parse_pkginfo_file,
     prepare_constraint_file,
     quote_editable_line_for_requirements_file,
     requirement_from_lockfile,
@@ -1411,10 +1410,10 @@ class TestInstallReqFromPipfileVcsRef:
 
 
 class TestParseMetadataFile:
-    """``parse_metadata_file``/``parse_pkginfo_file`` contract: return the
+    """``parse_metadata_file`` contract: return the
     project name, or None when it cannot be found — never raise.
 
-    Both functions used ``line.split("Name: ")[1]``, which raised an
+    It used ``line.split("Name: ")[1]``, which raised an
     IndexError on metadata lines without the space after the colon
     (``Name:pypa``), crashing best-effort package-name discovery for local
     directories and archives.
@@ -1432,8 +1431,16 @@ class TestParseMetadataFile:
     def test_missing_name_returns_none(self):
         assert parse_metadata_file("Version: 1.0\n") is None
 
-    def test_pkginfo_name_without_space(self):
-        assert parse_pkginfo_file("Name:no-space\nVersion: 1.0\n") == "no-space"
+    @pytest.mark.parametrize("field", ["name", "NAME"])
+    def test_field_name_is_case_insensitive(self, field):
+        assert parse_metadata_file(f"{field}: pypa\n") == "pypa"
+
+    def test_description_is_not_searched(self):
+        assert parse_metadata_file("Version: 1.0\n\nName: other\n") is None
+
+    def test_folded_header_does_not_end_the_headers(self):
+        content = "Description: a\n        \n        b\nName: pypa\n"
+        assert parse_metadata_file(content) == "pypa"
 
 
 class TestInstallReqFromPipfileVcsExtras:
@@ -1487,6 +1494,9 @@ class TestInstallReqFromPipfileVcsExtras:
         assert req_str == ("requests @ git+https://github.com/psf/requests.git@v2.31.0")
 
 
+_POETRY = '[build-system]\nbuild-backend = "poetry.core.masonry.api"\n'
+
+
 class TestNameDiscoveryParsersMalformedInput:
     """The name-discovery parsers feed ``determine_package_name`` (best-effort,
     contract: return None when the name cannot be determined).  Malformed
@@ -1514,58 +1524,50 @@ class TestNameDiscoveryParsersMalformedInput:
     def test_valid_setup_py(self):
         assert self._setup("NAME = 'mypkg'\nsetup(name=NAME)\n") == "mypkg"
 
-    def test_setup_py_about_dict_literal(self):
-        content = "about = {'__title__': 'mypkg'}\nsetup(name=about['__title__'])\n"
-        assert self._setup(content) == "mypkg"
-
-    def test_setup_py_about_subscript_assignment(self):
-        content = (
-            "about = {}\nabout['__title__'] = 'mypkg'\nsetup(name=about['__title__'])\n"
-        )
-        assert self._setup(content) == "mypkg"
-
     @pytest.mark.parametrize(
-        ("change", "expected"),
+        "content",
         [
-            ("metadata.update(name='new')", "new"),
-            ("metadata.update({'name': 'new'})", "new"),
-            ("metadata.update(version='1.0')", "old"),
-            ("metadata.update(name=get_name())", None),
-            ("metadata.update(runtime_values)", None),
-            ("metadata['name'] = get_name()", None),
-            ("metadata = load_metadata()", None),
-            ("metadata.clear()", None),
-            ("metadata.pop('name')", None),
-            ("metadata.pop('version', None)", "old"),
-            ("metadata |= other", None),
-            ("metadata.update(**other)", None),
-            ("del metadata['name']", None),
-            ("metadata.update(name='new')\nmetadata['name'] = 'last'", "last"),
+            "setup(name='mypkg')",
+            "import setuptools\nsetuptools.setup(name='mypkg')",
+            "NAME: str = 'mypkg'\nsetup(name=NAME)",
+            "def main():\n    setup(name='mypkg')\nmain()",
+            "NAME = 'mypkg'\ndef main():\n    setup(name=NAME)\nmain()",
         ],
     )
-    def test_setup_py_metadata_changes(self, change, expected):
-        content = (
-            f"metadata = {{'name': 'old'}}\n{change}\nsetup(name=metadata['name'])\n"
-        )
-        assert self._setup(content) == expected
+    def test_setup_py_certain_name(self, content):
+        assert self._setup(content) == "mypkg"
 
-    def test_setup_py_ignores_later_assignment(self):
-        content = (
-            "metadata = {'name': 'old'}\n"
-            "setup(name=metadata['name'])\n"
-            "metadata['name'] = 'later'\n"
-        )
-        assert self._setup(content) == "old"
+    def test_setup_py_without_name(self):
+        assert self._setup("setup(version='1.0')") == ""
 
-    def test_setup_py_exec_filled_about_is_undetermined_not_key(self):
-        # The requests-style about dict is filled by exec() at runtime; the
-        # literal key must not be reported as the package name.
-        content = (
-            "about = {}\n"
-            "with open('__version__.py') as f:\n"
-            "    exec(f.read(), about)\n"
-            "setup(name=about['__title__'])\n"
-        )
+    @pytest.mark.parametrize(
+        "content",
+        [
+            # More than one value or call: which one counts depends on the run.
+            "if x:\n    NAME = 'a'\nelse:\n    NAME = 'b'\nsetup(name=NAME)",
+            "if x:\n    setup(name='a')\nelse:\n    setup(name='b')",
+            "def unused():\n    setup(name='a')\nsetup(name='b')",
+            "NAME = 'a'\ndef f():\n    NAME = 'b'\nsetup(name=NAME)",
+            "NAME = 'a'\ndef f(NAME='b'):\n    setup(name=NAME)\nf()",
+            "NAME = 'a'\nfrom config import NAME\nsetup(name=NAME)",
+            "NAME = 'a'\nfrom config import *\nsetup(name=NAME)",
+            "NAME = 'a'\nNAME += 'b'\nsetup(name=NAME)",
+            "if x:\n    NAME = 'a'\nsetup(name=NAME)",
+            "NAME = 'a'\nmatch x:\n    case {**NAME}:\n        pass\nsetup(name=NAME)",
+            # Not the setup() of setuptools.
+            "logger.setup(name='a')",
+            "logger.setup(name='a')\nsetup(name='b')",
+            "def setup(name):\n    pass\nsetup(name='a')",
+            # Computed.
+            "setup(**{'name': 'a'})",
+            "setup(name='a' + 'b')",
+            "setup(name=f'{x}')",
+            "about = {'name': 'a'}\nsetup(name=about['name'])",
+            "about = {}\nexec(text, about)\nsetup(name=about['__title__'])",
+            "print('no call')",
+        ],
+    )
+    def test_setup_py_uncertain_name(self, content):
         assert self._setup(content) is None
 
     def test_valid_cfg(self):
@@ -1588,8 +1590,11 @@ class TestNameDiscoveryParsersMalformedInput:
     def test_toml_decode_error_returns_none(self):
         assert self._toml("not [valid") is None
 
+    def test_cfg_interpolation_error_returns_none(self):
+        assert self._cfg("[metadata]\nname = 100%pkg\n") is None
+
     def test_toml_poetry_without_name_returns_none(self):
-        content = '[tool.poetry]\npackages = [{include = "mylib"}]\n'
+        content = f"{_POETRY}[tool.poetry]\npackages = []\n"
         assert self._toml(content) is None
 
     @pytest.mark.parametrize(
@@ -1598,17 +1603,25 @@ class TestNameDiscoveryParsersMalformedInput:
             "project = 1",
             'project = ["name"]',
             "[project]\nname = 123",
-            "tool = false",
-            '[tool]\npoetry = "mylib"',
-            '[tool.poetry]\nname = ["mylib"]',
+            "[project]\nversion = '1.0'",
+            '[build-system]\nbuild-backend = "hatchling.build"',
+            f"{_POETRY}[tool]\npoetry = 'mylib'",
+            f"{_POETRY}[tool.poetry]\nname = ['mylib']",
+            f"{_POETRY}[project]\nname = 123\n[tool.poetry]\nname = 'mylib'",
         ],
     )
-    def test_toml_invalid_metadata_shape_returns_none(self, content):
+    def test_toml_without_certain_name_returns_none(self, content):
         assert self._toml(content) is None
 
-    def test_toml_invalid_project_name_can_use_poetry_name(self):
-        content = '[project]\nname = 123\n[tool.poetry]\nname = "mylib"\n'
-        assert self._toml(content) == "mylib"
+    def test_toml_poetry_name(self):
+        assert self._toml(f"{_POETRY}[tool.poetry]\nname = 'mylib'\n") == "mylib"
+
+    @pytest.mark.parametrize(
+        "content",
+        ["", '[build-system]\nbuild-backend = "setuptools.build_meta"', "tool = false"],
+    )
+    def test_toml_leaves_name_to_setuptools(self, content):
+        assert self._toml(content) == ""
 
 
 def test_prepare_constraint_file_drops_cache_dir_value(tmp_path):
