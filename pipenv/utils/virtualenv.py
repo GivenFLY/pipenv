@@ -18,7 +18,7 @@ from pipenv.utils.display import print_path
 from pipenv.utils.environment import ensure_environment
 from pipenv.utils.fileutils import create_tracked_tempdir
 from pipenv.utils.processes import subprocess_run
-from pipenv.utils.shell import find_python, shorten_path
+from pipenv.utils.shell import find_python, get_workon_home, shorten_path
 
 
 def virtualenv_scripts_dir(b):
@@ -181,8 +181,16 @@ def _is_redirected(project, location):
     project_directory = getattr(project.pipfile, "project_directory", None)
     if not project_directory or not (Path(project_directory) / ".venv").is_file():
         return False
-    target = Path(project.venv_locator.get_location())
-    return target.resolve() == Path(location).resolve()
+    # The file is ignored for a RAM environment.
+    if getattr(getattr(project, "s", None), "PIPENV_VENV_IN_RAM", False) is True:
+        return False
+    location = Path(location).resolve()
+    # Pipenv writes a ``.venv`` file itself for its default location. A failed
+    # removal can leave that environment without pyvenv.cfg and the record.
+    default = get_workon_home() / project.venv_locator.name
+    if default.resolve() == location:
+        return False
+    return Path(project.venv_locator.get_location()).resolve() == location
 
 
 def _has_other_files(location):

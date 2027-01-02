@@ -154,8 +154,14 @@ in place if it cannot verify ownership.
 
 Pipenv does not create a virtual environment in a directory that a `.venv`
 file points to if that directory already has other files in it.
-`pipenv --rm` does not delete such a directory if it has no `pyvenv.cfg`. It
-also never deletes a directory that contains the project.
+`pipenv --rm` does not delete such a directory if it has no `pyvenv.cfg`, for
+example a conda environment. It also never deletes a directory that contains
+the project. If a `.venv` file that you wrote points to an environment that was
+only partly removed, delete the rest of it yourself.
+
+If the directory has a `pyvenv.cfg`, `pipenv --rm` deletes all of it, including
+files that are not part of the environment. Earlier versions of Pipenv could
+create an environment next to such files, so check the directory first.
 
 To opt out, set this in the Pipfile:
 

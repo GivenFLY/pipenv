@@ -179,6 +179,7 @@ def test_no_git_hint_outside_repository(tmp_path, monkeypatch):
 def make_redirected_project(tmp_path, content):
     project = make_project(tmp_path, venv=tmp_path / "project" / content)
     project.venv_locator.get_location = lambda: project.venv_locator.location
+    project.venv_locator.name = "env"
     (tmp_path / "project" / ".venv").write_text(content, encoding="utf-8")
     return project
 
@@ -218,3 +219,29 @@ def test_no_virtualenv_among_other_files(tmp_path, monkeypatch, content):
     with pytest.raises(VirtualenvException, match="other files"):
         virtualenv.do_create_virtualenv(project, python="python")
     create.assert_not_called()
+
+
+@pytest.mark.utils
+@pytest.mark.parametrize("in_ram", [False, True])
+def test_leftovers_of_an_own_environment_are_not_foreign(tmp_path, monkeypatch, in_ram):
+    """Pipenv writes ``.venv`` itself, and ignores it for a RAM environment."""
+    monkeypatch.setenv("WORKON_HOME", str(tmp_path / "central"))
+    project = make_project(tmp_path)
+    project.s.PIPENV_VENV_IN_RAM = in_ram
+    project.pipfile.location = str(tmp_path / "project" / "Pipfile")
+    location = tmp_path / ("ram" if in_ram else "central") / "env"
+    project.venv_locator = SimpleNamespace(
+        name="env", location=location, get_location=lambda: location
+    )
+    (tmp_path / "project" / ".venv").write_text(f"{tmp_path / 'central' / 'env'}\n")
+    # A failed removal can delete pyvenv.cfg and the record first.
+    (location / "bin").mkdir(parents=True)
+    (location / "bin" / "python").touch()
+
+    assert virtualenv._reason_to_keep(project, location) is None
+    create = mock.Mock(side_effect=RuntimeError("reached"))
+    monkeypatch.setattr(virtualenv, "python_version", create)
+    with pytest.raises(RuntimeError, match="reached"):
+        virtualenv.do_create_virtualenv(project, python="python")
+    assert virtualenv.cleanup_virtualenv(project) is True
+    assert not location.exists()
