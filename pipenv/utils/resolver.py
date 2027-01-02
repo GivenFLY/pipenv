@@ -1193,10 +1193,12 @@ class Resolver:
         T_F.3.
         """
         results: dict[str, dict[str, Any]] = {}
+        resolved_skipped: dict[str, InstallRequirement] = {}
 
         # Handle resolved packages
         for ireq in self.resolved_tree:
             if pep423_name(ireq.name) in self.skipped:
+                resolved_skipped[pep423_name(ireq.name)] = ireq
                 continue
 
             collected_hashes = self.hashes.get(ireq, set())
@@ -1240,6 +1242,19 @@ class Resolver:
             pipfile_entry = self.pipfile_entries.get(req_name, {})
 
             name, entry = self.clean_skipped_result(req_name, install_req, pipfile_entry)
+
+            # Another package needs it here, so the lock must keep that version.
+            resolved = resolved_skipped.get(req_name)
+            if (
+                resolved is not None
+                and entry.get("version")
+                and not install_req.link
+                and is_pinned_requirement(resolved)
+            ):
+                version = next(iter(resolved.specifier)).version
+                if install_req.specifier.contains(version, prereleases=True):
+                    entry["version"] = f"=={version}"
+                    entry["hashes"] = sorted(self.hashes.get(resolved, ()))
 
             if name in results:
                 results[name].update(entry)

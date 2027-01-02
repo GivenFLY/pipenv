@@ -1,0 +1,302 @@
+"""Pin the packages that their marker excludes on the locking platform.
+
+No backend resolves such a package, because its dependencies may not be
+available here. But the lock is also used on the platforms that need the
+package, so its entry still needs an exact version and hashes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+from pipenv.patched.pip._vendor.packaging.markers import (
+    InvalidMarker,
+    Marker,
+    Variable,
+    default_environment,
+)
+from pipenv.patched.pip._vendor.packaging.specifiers import (
+    InvalidSpecifier,
+    SpecifierSet,
+)
+from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
+from pipenv.patched.pip._vendor.packaging.version import InvalidVersion, Version
+from pipenv.utils import err
+
+if TYPE_CHECKING:
+    from pipenv.resolver.schema import LockedRequirement, ResolvedDeps, ResolverRequest
+
+_PYTHON_VARIABLES = {"python_version", "python_full_version"}
+# Python versions to look for when a marker excludes the target Python.
+_PYTHON_VERSIONS = ("2.7", *(f"3.{minor}" for minor in range(40)))
+
+
+def _target_environment(python_full_version: str | None) -> dict[str, Any]:
+    environment: dict[str, Any] = dict(default_environment())
+    if python_full_version:
+        environment["python_full_version"] = python_full_version
+        environment["python_version"] = ".".join(python_full_version.split(".")[:2])
+    return environment
+
+
+def _is_excluded(markers: str | None, environment: Mapping[str, Any]) -> bool:
+    if not markers:
+        return False
+    try:
+        return not Marker(markers).evaluate(dict(environment))
+    except InvalidMarker:
+        return False
+
+
+def _python_clauses_hold(nodes: Any, environment: Mapping[str, Any]) -> bool:
+    """Evaluate only the Python clauses of a parsed marker; others count as true."""
+    groups: list[list[bool]] = [[]]
+    for node in nodes:
+        if node == "or":
+            groups.append([])
+        elif isinstance(node, list):
+            groups[-1].append(_python_clauses_hold(node, environment))
+        elif isinstance(node, tuple):
+            names = {part.value for part in node if isinstance(part, Variable)}
+            groups[-1].append(
+                not names & _PYTHON_VARIABLES
+                or Marker(" ".join(part.serialize() for part in node)).evaluate(
+                    dict(environment)
+                )
+            )
+    return any(all(group) for group in groups)
+
+
+def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | None:
+    """The Python that a package with this marker has to support.
+
+    That is the target Python, or the closest one that the marker allows:
+    3.11 for ``python_version < '3.12'`` when locking with Python 3.13.
+    """
+    nodes = Marker(markers)._markers
+    target = Version(environment["python_full_version"].removesuffix("+"))
+    if _python_clauses_hold(nodes, environment):
+        return target.base_version
+
+    def distance(python_version: str) -> tuple[int, int]:
+        version = Version(python_version)
+        return abs(version.major - target.major), abs(version.minor - target.minor)
+
+    for python_version in sorted(_PYTHON_VERSIONS, key=distance):
+        full_version = f"{python_version}.0"
+        if _python_clauses_hold(nodes, _target_environment(full_version)):
+            return full_version
+    return None
+
+
+def _supports_python(requires_python: str | None, python: str) -> bool:
+    try:
+        return SpecifierSet(requires_python or "").contains(python, prereleases=True)
+    except InvalidSpecifier:
+        return True  # Like pip, ignore invalid metadata.
+
+
+def _exact_version(version: str | None) -> str | None:
+    """The version of an ``==`` pin, or None for a range, ``*`` or ``==3.*``."""
+    if not version or not version.startswith("=="):
+        return None
+    try:
+        return str(Version(version.removeprefix("==")))
+    except InvalidVersion:
+        return None
+
+
+def _normalize_version(entry: LockedRequirement) -> LockedRequirement:
+    """Add the ``==`` that a Pipfile may leave out, as in ``3.*``."""
+    version = (entry.version or "").strip()
+    if version in ("*", "==*"):
+        return replace(entry, version="*")
+    if version and version[0] not in "=<>!~":
+        return replace(entry, version=f"=={version}")
+    return entry
+
+
+def _needs_pin(entry: LockedRequirement, environment: Mapping[str, Any]) -> bool:
+    return bool(
+        entry.version
+        and not entry.hashes
+        and not (entry.vcs or entry.file or entry.path or entry.editable)
+        and _is_excluded(entry.markers, environment)
+    )
+
+
+def _pin(
+    resolver: Any,
+    entry: LockedRequirement,
+    default_version: str | None,
+    environment: Mapping[str, Any],
+) -> LockedRequirement | None:
+    from pipenv.patched.pip._internal.req.constructors import install_req_from_line
+
+    specifier = SpecifierSet("" if entry.version == "*" else entry.version or "")
+    version = _exact_version(entry.version)
+    if version is None and default_version is not None:
+        # "default" and the other categories can be installed together.
+        if specifier.contains(default_version, prereleases=True):
+            version = default_version
+    if version is None:
+        python = _python_for_marker(entry.markers or "", environment)
+        if python is None:
+            return None
+        # Wheels for another platform are fine here, so this finder does not
+        # check the compatibility. Only Requires-Python has to be checked.
+        found = resolver.hash_finder.find_best_candidate(entry.name, specifier)
+        versions = [
+            candidate.version
+            for candidate in found.applicable_candidates
+            if not candidate.link.is_yanked
+            and _supports_python(candidate.link.requires_python, python)
+        ]
+        if not versions:
+            return None
+        version = str(max(versions))
+    pinned = f"=={version}"
+    hashes = resolver.collect_hashes(install_req_from_line(f"{entry.name}{pinned}"))
+    return replace(entry, version=pinned, hashes=tuple(sorted(hashes or ())))
+
+
+def pin_skipped_packages(
+    request: ResolverRequest, locked: Sequence[LockedRequirement]
+) -> tuple[LockedRequirement, ...]:
+    """Give each package that its marker excludes here a version and hashes.
+
+    An entry that cannot be pinned keeps its specifier, with a warning. It is
+    not needed on this platform, so it must not make the lock fail.
+    """
+    environment = _target_environment(request.python_marker_override)
+    if not any(_needs_pin(entry, environment) for entry in locked):
+        return tuple(locked)
+
+    from pipenv.project import Project
+    from pipenv.utils.dependencies import get_pipfile_category_using_lockfile_section
+    from pipenv.utils.fileutils import create_tracked_tempdir
+    from pipenv.utils.resolver import Resolver
+
+    project = Project(chdir=False)
+    category = get_pipfile_category_using_lockfile_section(request.category)
+    pipfile_entries = {
+        canonicalize_name(name): entry
+        for name, entry in project.pipfile.get_section(category).items()
+        if isinstance(entry, Mapping)
+    }
+    index_lookup = {
+        name: entry["index"]
+        for name, entry in pipfile_entries.items()
+        if entry.get("index")
+    }
+    index_lookup.update(
+        {canonicalize_name(entry.name): entry.index for entry in locked if entry.index}
+    )
+    resolver = Resolver(
+        set(),
+        create_tracked_tempdir(suffix="-requirements", prefix="pipenv-"),
+        project,
+        [
+            {"name": s.name, "url": s.url, "verify_ssl": s.verify_ssl}
+            for s in request.sources
+        ],
+        index_lookup=index_lookup,
+        pre=request.options.pre,
+        extra_pip_args=list(request.extra_pip_args),
+    )
+    resolver.cool_down_cutoff = request.options.cool_down_cutoff
+    default_deps = request.resolved_default_deps
+    default_versions = {
+        canonicalize_name(entry.name): _exact_version(_normalize_version(entry).version)
+        for entry in (default_deps.entries if default_deps else ())
+        if _is_excluded(entry.markers, environment)
+    }
+
+    result = []
+    for entry in locked:
+        name = canonicalize_name(entry.name)
+        if not _needs_pin(entry, environment) or pipfile_entries.get(name, {}).get(
+            "skip_resolver"
+        ):
+            result.append(entry)
+            continue
+        reason = "no matching version was found"
+        try:
+            pinned = _pin(
+                resolver,
+                _normalize_version(entry),
+                default_versions.get(name),
+                environment,
+            )
+        except Exception as exc:  # noqa: BLE001 - not needed on this platform
+            pinned = None
+            reason = str(exc)
+        if pinned is None:
+            err.print(
+                f"Could not pin {entry.name!r} for other platforms "
+                f"({entry.markers}): {reason}",
+                style="yellow",
+                markup=False,
+                emoji=False,
+            )
+        result.append(pinned or entry)
+    return tuple(result)
+
+
+def relax_skipped_constraints(
+    request: ResolverRequest, *, other_platforms: bool = False
+) -> ResolverRequest:
+    """Constrain by the Pipfile specifier of a default package excluded here.
+
+    A pin for another Python version may be too old for this one. A pin for
+    another platform is only relaxed on demand, if it makes the lock fail:
+    usually, one version can be used on all platforms.
+    """
+    from pipenv.resolver.backends._pipfile import pipfile_context
+    from pipenv.resolver.schema import ResolvedDeps
+    from pipenv.utils.dependencies import get_constraints_from_deps, translate_markers
+
+    default_deps: ResolvedDeps | None = request.resolved_default_deps
+    environment = _target_environment(request.python_marker_override)
+    if default_deps is None or not any(
+        _exact_version(entry.version) and _is_excluded(entry.markers, environment)
+        for entry in default_deps.entries
+    ):
+        return request
+
+    packages = {
+        canonicalize_name(name): entry
+        for name, entry in pipfile_context("packages")[0].items()
+        if isinstance(entry, Mapping)
+    }
+    entries: list[LockedRequirement] = []
+    for entry in default_deps.entries:
+        name = canonicalize_name(entry.name)
+        pipfile_entry = packages.get(name)
+        version = _exact_version(entry.version)
+        markers = (
+            translate_markers(pipfile_entry).get("markers") if pipfile_entry else None
+        )
+        if (
+            version is None
+            or not _is_excluded(entry.markers, environment)
+            or not _is_excluded(markers, environment)
+            or not (
+                other_platforms
+                or not _python_clauses_hold(Marker(markers)._markers, environment)
+            )
+        ):
+            entries.append(entry)
+            continue
+        specifier = "".join(
+            constraint.removeprefix(name)
+            for constraint in get_constraints_from_deps({name: pipfile_entry})
+        )
+        if not SpecifierSet(specifier).contains(version, prereleases=True):
+            # Another package chose this version, so it is needed here too.
+            entries.append(entry)
+        elif specifier:
+            entries.append(replace(entry, version=specifier))
+    return replace(request, resolved_default_deps=ResolvedDeps(entries=tuple(entries)))

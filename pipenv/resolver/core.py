@@ -734,8 +734,21 @@ def resolve_for_pipenv(request: ResolverRequest) -> ResolverResponse:
         )
 
     with span("resolve", backend=backend_name) as event:
-        response = backend.resolve(request)
-        if not isinstance(response.result, ResolverSuccess):
+        # Lazy import: see the note on patched-pip in the module docstring.
+        from pipenv.utils.skipped import pin_skipped_packages, relax_skipped_constraints
+
+        constrained = relax_skipped_constraints(request)
+        response = backend.resolve(constrained)
+        if isinstance(response.result, ResolutionError):
+            relaxed = relax_skipped_constraints(request, other_platforms=True)
+            if relaxed != constrained:
+                retried = backend.resolve(relaxed)
+                if isinstance(retried.result, ResolverSuccess):
+                    response = retried
+        if isinstance(response.result, ResolverSuccess):
+            locked = pin_skipped_packages(request, response.result.locked)
+            response = replace(response, result=replace(response.result, locked=locked))
+        else:
             event["reason"] = "error"
     cutoff = request.options.cool_down_cutoff
     if cutoff is not None and isinstance(response.result, ResolutionError):

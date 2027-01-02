@@ -1883,7 +1883,7 @@ def upgrade(
             elif category != "default" and lockfile.get(category):
                 lockfile[category].update(
                     overwrite_with_default(
-                        lockfile.get("default", {}), lockfile[category]
+                        lockfile.get("default", {}), lockfile[category], project=project
                     )
                 )
         if pyproject_backed and "default" in categories and project.settings.use_pylock:

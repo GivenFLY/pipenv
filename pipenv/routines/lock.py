@@ -740,6 +740,7 @@ def do_lock(project, ctx: RoutineContext):
                         lockfile.get("default", {}),
                         lockfile[category],
                         dev_statuses=lock_context.statuses.get(category),
+                        project=project,
                     )
                 )
     # Several categories can lock the same project. Keep stdout machine-readable.
@@ -794,8 +795,15 @@ def do_lock(project, ctx: RoutineContext):
     return None
 
 
-def overwrite_with_default(default, dev, *, dev_statuses=None):
-    for pkg in set(dev) & set(default):
+def overwrite_with_default(default, dev, *, dev_statuses=None, project=None):
+    shared = set(dev) & set(default)
+    if project is not None and any(default[pkg].get("markers") for pkg in shared):
+        from pipenv.routines.update import _get_active_pins
+
+        # A default pin for other platforms must not hide one that is needed here.
+        active_default, active_dev = _get_active_pins(project, default, dev)
+        shared -= active_dev.keys() - active_default.keys()
+    for pkg in shared:
         if not disjoint_platforms(default[pkg], dev[pkg]):
             dev[pkg] = default[pkg]
             # The replaced source's status no longer applies to this pin.
