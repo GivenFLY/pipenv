@@ -176,9 +176,47 @@ def remove_venv_redirect(project, venv_path, identity):
     return True
 
 
+def _is_redirected(project, location):
+    """Whether a ``.venv`` file, not Pipenv, chose this location."""
+    project_directory = getattr(project.pipfile, "project_directory", None)
+    if not project_directory or not (Path(project_directory) / ".venv").is_file():
+        return False
+    target = Path(project.venv_locator.get_location())
+    return target.resolve() == Path(location).resolve()
+
+
+def _has_other_files(location):
+    """Whether the directory has files in it but is not a virtualenv."""
+    location = Path(location)
+    return (
+        location.is_dir()
+        and not _is_empty_dir(location)
+        and not (location / "pyvenv.cfg").is_file()
+        and _read_redirect_record(location) is None
+    )
+
+
+def _reason_to_keep(project, location):
+    """Explain why deleting this directory would delete more than a virtualenv."""
+    project_directory = getattr(project.pipfile, "project_directory", None)
+    if project_directory and Path(project_directory).resolve().is_relative_to(
+        Path(location).resolve()
+    ):
+        return "It contains the project."
+    if _has_other_files(location) and _is_redirected(project, location):
+        return "The .venv file points to it, but it has no pyvenv.cfg."
+    return None
+
+
 @traced("environment")
 def do_create_virtualenv(project, python=None, site_packages=None, pypi_mirror=None):
     """Creates a virtualenv."""
+    location = _virtualenv_dest(project)
+    if _has_other_files(location) and _is_redirected(project, location):
+        raise exceptions.VirtualenvException(
+            f"The .venv file points to {location}, which has other files in it. "
+            "Use a new or empty directory for the virtualenv."
+        )
     err.print("[bold]Creating a virtualenv for this project[/bold]")
     err.print(
         f"Pipfile: [bold][yellow]{rich_escape(str(project.pipfile.location))}[/yellow][/bold]"
@@ -472,6 +510,13 @@ def cleanup_virtualenv(project, bare=True) -> bool:
     if not bare:
         console.print("[red]Environment creation aborted.[/red]")
     location = project.venv_locator.location
+    reason = _reason_to_keep(project, location)
+    if reason:
+        err.print(
+            f"[bold][red]Error:[/red][/bold] Not removing "
+            f"[green]{rich_escape(str(location))}[/green]. {reason}"
+        )
+        return False
     identity = _read_redirect_record(location)
     try:
         # Delete the virtualenv.

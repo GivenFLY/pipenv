@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 
+from pipenv.exceptions import VirtualenvException
 from pipenv.utils import virtualenv
 
 
@@ -173,3 +174,47 @@ def test_no_git_hint_outside_repository(tmp_path, monkeypatch):
     )
     assert virtualenv.write_venv_redirect(project) is True
     assert printed == []
+
+
+def make_redirected_project(tmp_path, content):
+    project = make_project(tmp_path, venv=tmp_path / "project" / content)
+    project.venv_locator.get_location = lambda: project.venv_locator.location
+    (tmp_path / "project" / ".venv").write_text(content, encoding="utf-8")
+    return project
+
+
+@pytest.mark.utils
+@pytest.mark.parametrize("content", ["..", "."])
+def test_cleanup_keeps_a_directory_with_the_project(tmp_path, capsys, content):
+    project = make_redirected_project(tmp_path, content)
+    (project.venv_locator.location / "pyvenv.cfg").touch()
+    assert virtualenv.cleanup_virtualenv(project) is False
+    assert (tmp_path / "project" / ".venv").exists()
+    assert (project.venv_locator.location / "pyvenv.cfg").exists()
+    assert "contains the project" in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.utils
+@pytest.mark.parametrize("is_virtualenv", [False, True])
+def test_cleanup_of_a_redirect_needs_a_virtualenv(tmp_path, is_virtualenv):
+    project = make_redirected_project(tmp_path, "../shared")
+    shared = tmp_path / "shared"
+    (shared / "bin").mkdir(parents=True)
+    (shared / "bin" / "activate").touch()
+    if is_virtualenv:
+        (shared / "pyvenv.cfg").touch()
+    assert virtualenv.cleanup_virtualenv(project) is is_virtualenv
+    assert shared.exists() is not is_virtualenv
+
+
+@pytest.mark.utils
+@pytest.mark.parametrize("content", ["..", "../shared"])
+def test_no_virtualenv_among_other_files(tmp_path, monkeypatch, content):
+    project = make_redirected_project(tmp_path, content)
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "notes.txt").touch()
+    create = mock.Mock()
+    monkeypatch.setattr(virtualenv, "subprocess_run", create)
+    with pytest.raises(VirtualenvException, match="other files"):
+        virtualenv.do_create_virtualenv(project, python="python")
+    create.assert_not_called()

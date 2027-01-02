@@ -152,6 +152,11 @@ in the environment and still points to that environment. Pipenv preserves
 pre-existing redirects, including absolute paths, and leaves the redirect
 in place if it cannot verify ownership.
 
+Pipenv does not create a virtual environment in a directory that a `.venv`
+file points to if that directory already has other files in it.
+`pipenv --rm` does not delete such a directory if it has no `pyvenv.cfg`. It
+also never deletes a directory that contains the project.
+
 To opt out, set this in the Pipfile:
 
 ```toml
