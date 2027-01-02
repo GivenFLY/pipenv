@@ -191,7 +191,7 @@ use_pylock = true
 pylock_name = "dev"  # This will generate pylock.dev.toml
 ```
 
-The file is always in the project directory, so the name cannot contain `/` or `\`.
+The name is part of a file name, so it cannot contain `/` or `\`.
 
 ### Recording attestation identities
 
