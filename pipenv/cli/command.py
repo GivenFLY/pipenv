@@ -17,6 +17,7 @@ from pipenv.exceptions import RequirementsConflictError, RequirementsIndexError
 from pipenv.patched.pip._vendor.rich.markup import escape as rich_escape
 from pipenv.patched.pip._vendor.rich.text import Text
 from pipenv.utils import console, err
+from pipenv.utils.display import print_path
 from pipenv.utils.environment import load_dot_env
 from pipenv.utils.processes import subprocess_run
 
@@ -46,7 +47,7 @@ def do_py(project, system=False, bare=False):
         sys.exit(1)
 
     try:
-        (print if bare else console.print)(
+        (print_path if bare else console.print)(
             project.venv_locator._which("python", allow_global=system)
         )
     except AttributeError:
@@ -1189,7 +1190,7 @@ def cli():
                     " [red]yet![/red]"
                 )
                 sys.exit(1)
-            print(state.project.venv_locator.location)
+            print_path(state.project.venv_locator.location)
             return 0
 
         if args.rm:
