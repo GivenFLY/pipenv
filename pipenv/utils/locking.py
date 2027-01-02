@@ -13,11 +13,15 @@ from typing import Any, cast
 
 from pipenv.patched.pip._internal.req.req_install import InstallRequirement
 from pipenv.patched.pip._vendor.packaging.markers import Marker
+from pipenv.patched.pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
+from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
+from pipenv.patched.pip._vendor.packaging.version import InvalidVersion
 from pipenv.resolver.schema import LockedRequirement
 from pipenv.utils import pipfile_models
 from pipenv.utils.dependencies import (
     clean_resolved_dep,
     expansive_install_req_from_line,
+    get_constraints_from_deps,
     is_editable,
     is_vcs,
     merge_items,
@@ -44,6 +48,29 @@ def merge_markers(entry, markers):
             entry["markers"] = f"({entry['markers']}) and ({marker})"
 
 
+def _can_share_index_pin(dep, name, pipfile_entry):
+    if any(
+        is_vcs(entry) or {"path", "uri", "file"} & entry.keys()
+        for entry in (dep, pipfile_entry)
+    ):
+        return False
+    if pipfile_entry.get("index") and pipfile_entry["index"] != dep.get("index"):
+        return False
+    version = dep.get("version")
+    if not version:
+        return False
+    name = canonicalize_name(name)
+    constraint = next(iter(get_constraints_from_deps({name: pipfile_entry})), None)
+    if constraint is None:
+        return False
+    try:
+        return SpecifierSet(constraint.removeprefix(name)).contains(
+            version.removeprefix("=="), prereleases=True
+        )
+    except (InvalidSpecifier, InvalidVersion):
+        return False
+
+
 def get_locked_dep(
     project, dep, pipfile_section, current_entry=None, *, marker_environment=None
 ):
@@ -57,14 +84,6 @@ def get_locked_dep(
             if pep423_name(pipfile_key) == dep_name or pipfile_key == dep_name:
                 is_top_level = True
                 if isinstance(pipfile_entry, dict):
-                    # Copy before mutating: pipfile_section is the cached
-                    # parsed_pipfile, so popping in place strips the original
-                    # Pipfile entry and corrupts the next write_toml.
-                    pipfile_entry = {
-                        k: v
-                        for k, v in pipfile_entry.items()
-                        if k not in ("version", "ref")
-                    }
                     manifest_marker = (
                         translate_markers(pipfile_entry).get("markers")
                         if marker_environment is not None
@@ -77,11 +96,24 @@ def get_locked_dep(
                             not resolved_marker
                             or Marker(resolved_marker).evaluate(environment)
                         ):
-                            # The resolver reached the package through an active
-                            # dependency. The inactive direct entry does not apply.
+                            # The same pin can serve the direct and transitive
+                            # requirements wherever either marker applies.
+                            if resolved_marker and _can_share_index_pin(
+                                dep, pipfile_key, pipfile_entry
+                            ):
+                                dep["markers"] = (
+                                    f"({resolved_marker}) or ({manifest_marker})"
+                                )
                             is_top_level = False
                             break
-                    dep.update(pipfile_entry)
+                    # Keep the cached Pipfile entry intact for later writes.
+                    dep.update(
+                        {
+                            k: v
+                            for k, v in pipfile_entry.items()
+                            if k not in ("version", "ref")
+                        }
+                    )
                 break
 
     # clean the dependency

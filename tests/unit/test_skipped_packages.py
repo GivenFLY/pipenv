@@ -134,8 +134,40 @@ def test_pin_needs_a_file_for_the_platform():
 )
 def test_pin_shares_the_default_version_if_it_matches(version, expected):
     entry = LockedRequirement(name="pkg", version=version, markers=ELSEWHERE)
-    pinned = skipped._pin(_resolver(_candidate("3.0")), entry, "1.5", ENVIRONMENT)
+    pinned = skipped._pin(
+        _resolver(_candidate("1.5"), _candidate("3.0")), entry, "1.5", ENVIRONMENT
+    )
     assert pinned.version == expected
+
+
+def test_pin_rejects_default_version_without_a_compatible_file():
+    entry = LockedRequirement(name="pkg", version="*", markers=INTEL_MAC)
+    resolver = _resolver(
+        _candidate("1.0", platform="win_amd64"),
+        _candidate("2.0", platform="macosx_10_9_x86_64"),
+    )
+    assert skipped._pin(resolver, entry, "1.0", ENVIRONMENT).version == "==2.0"
+
+
+def test_pin_allows_later_patch_of_current_minor_on_another_platform():
+    environment = skipped._target_environment("3.11.0")
+    entry = LockedRequirement(
+        name="pkg",
+        version="*",
+        markers="sys_platform == 'win32' and python_version == '3.11'",
+    )
+    resolver = _resolver(_candidate("1.0", requires_python=">3.11", platform="win_amd64"))
+    assert skipped._pin(resolver, entry, None, environment).version == "==1.0"
+
+
+def test_pin_rejects_artifact_requiring_a_patch_outside_the_marker():
+    entry = LockedRequirement(
+        name="pkg",
+        version="*",
+        markers="python_full_version < '3.11.4' and python_version == '3.11'",
+    )
+    resolver = _resolver(_candidate("1.0", requires_python=">=3.11.4"))
+    assert skipped._pin(resolver, entry, None, ENVIRONMENT) is None
 
 
 @pytest.mark.parametrize(

@@ -165,6 +165,13 @@ def _supports_wheel(link: Any, markers: str, python: str) -> bool:
     return False
 
 
+def _patch_boundaries(condition: str):
+    for major, minor, patch in re.findall(r"\b(\d+)\.(\d+)(?:\.(\d+))?\b", condition):
+        for offset in (0, 1, -1):
+            if (adjacent := int(patch or "0") + offset) >= 0:
+                yield f"{major}.{minor}.{adjacent}"
+
+
 def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | None:
     """The Python that a package with this marker has to support.
 
@@ -183,10 +190,7 @@ def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | No
     # Sample either side of a patch boundary as well as the boundary itself.
     # A strict interval can exclude both the named version and the .0 release.
     versions = dict.fromkeys(f"{version}.0" for version in _PYTHON_VERSIONS)
-    for major, minor, patch in re.findall(r"\b(\d+)\.(\d+)\.(\d+)\b", markers):
-        for offset in (0, 1, -1):
-            if (adjacent := int(patch) + offset) >= 0:
-                versions[f"{major}.{minor}.{adjacent}"] = None
+    versions.update(dict.fromkeys(_patch_boundaries(markers)))
     for full_version in sorted(versions, key=distance):
         if _python_clauses_hold(nodes, _target_environment(full_version)):
             return full_version
@@ -198,6 +202,28 @@ def _supports_python(requires_python: str | None, python: str) -> bool:
         return SpecifierSet(requires_python or "").contains(python, prereleases=True)
     except InvalidSpecifier:
         return True  # Like pip, ignore invalid metadata.
+
+
+def _supports_target(link: Any, markers: str, python: str) -> bool:
+    if _supports_python(link.requires_python, python) and _supports_wheel(
+        link, markers, python
+    ):
+        return True
+    if not link.requires_python:
+        return False
+
+    # The closest Python selected from the marker is a sample of its minor
+    # version. The artifact may require a later patch of that same minor.
+    minor = ".".join(python.split(".")[:2])
+    nodes = Marker(markers)._markers
+    versions = dict.fromkeys(_patch_boundaries(f"{markers} {link.requires_python}"))
+    return any(
+        _supports_python(link.requires_python, alternate)
+        and _python_clauses_hold(nodes, _target_environment(alternate))
+        and _supports_wheel(link, markers, alternate)
+        for alternate in versions
+        if alternate.startswith(f"{minor}.") and alternate != python
+    )
 
 
 def _exact_version(version: str | None) -> str | None:
@@ -239,12 +265,9 @@ def _pin(
 
     specifier = SpecifierSet("" if entry.version == "*" else entry.version or "")
     version = _exact_version(entry.version)
-    if version is None and default_version is not None:
-        # "default" and the other categories can be installed together.
-        if specifier.contains(default_version, prereleases=True):
-            version = default_version
     if version is None:
-        python = _python_for_marker(entry.markers or "", environment)
+        markers = entry.markers or ""
+        python = _python_for_marker(markers, environment)
         if python is None:
             return None
         # This finder does not check the compatibility with this platform. So
@@ -255,16 +278,24 @@ def _pin(
             candidate
             for candidate in finder.find_all_candidates(entry.name)
             if not candidate.link.is_yanked
-            and _supports_python(candidate.link.requires_python, python)
-            and _supports_wheel(candidate.link, entry.markers or "", python)
+            and _supports_target(candidate.link, markers, python)
         ]
-        # Apply the finder's release policy after checking the target, so an
-        # incompatible final release cannot suppress a compatible prerelease.
-        evaluator = finder.make_candidate_evaluator(entry.name, specifier)
-        applicable = evaluator.get_applicable_candidates(candidates)
-        if not applicable:
-            return None
-        version = str(max(candidate.version for candidate in applicable))
+        # Prefer the default pin when the categories can use the same artifact.
+        preferred = Version(default_version) if default_version is not None else None
+        if (
+            preferred is not None
+            and specifier.contains(preferred, prereleases=True)
+            and any(candidate.version == preferred for candidate in candidates)
+        ):
+            version = str(preferred)
+        else:
+            # Apply release policy after checking compatibility, so an
+            # incompatible final release cannot suppress a compatible prerelease.
+            evaluator = finder.make_candidate_evaluator(entry.name, specifier)
+            applicable = evaluator.get_applicable_candidates(candidates)
+            if not applicable:
+                return None
+            version = str(max(candidate.version for candidate in applicable))
     pinned = f"=={version}"
     hashes = resolver.collect_hashes(install_req_from_line(f"{entry.name}{pinned}"))
     return replace(entry, version=pinned, hashes=tuple(sorted(hashes or ())))

@@ -7,6 +7,7 @@ from hashlib import sha256
 
 import pytest
 
+from pipenv.patched.pip._vendor.packaging.markers import Marker
 from pipenv.utils.pylock import PylockFile
 from tests.integration.package_fixtures import add_to_index
 
@@ -159,6 +160,82 @@ skipped = {{version = "*", {marker}}}
     assert lockfile["default"]["skipped"]["version"] == "==1.0"
     assert lockfile["default"]["skipped"]["hashes"]
     assert "markers" not in lockfile["default"]["skipped"]
+
+
+def test_pin_covers_direct_and_transitive_platforms(lock):
+    lockfile, pylock = lock(
+        [
+            _package("skipped", "1.0"),
+            _package(
+                "parent", "1.0", requires=[f"skipped; sys_platform == '{sys.platform}'"]
+            ),
+        ],
+        f"""
+[packages]
+parent = {{version = "*", markers = "sys_platform == '{sys.platform}'"}}
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
+""",
+        "use_pylock = true",
+    )
+    pin = lockfile["default"]["skipped"]
+    [package] = [package for package in pylock.packages if package["name"] == "skipped"]
+    for marker_text in (pin["markers"], package["marker"]):
+        marker = Marker(marker_text)
+        group = {"dependency_groups": frozenset({"default"})}
+        assert marker.evaluate(
+            {**group, "sys_platform": sys.platform}, context="lock_file"
+        )
+        assert marker.evaluate({**group, "sys_platform": OTHER}, context="lock_file")
+        assert not marker.evaluate(
+            {**group, "sys_platform": "unrelated"}, context="lock_file"
+        )
+    assert pin["version"] == "==1.0"
+    assert pin["hashes"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Both requirements must be inactive")
+def test_category_keeps_its_pin_for_a_different_platform(lock):
+    lockfile, _ = lock(
+        [
+            _package("skipped", "1.0", tag="py3-none-win_amd64"),
+            _package("skipped", "2.0", tag="py3-none-macosx_11_0_arm64"),
+        ],
+        """
+[packages]
+skipped = {version = "*", markers = "sys_platform == 'win32'"}
+
+[dev-packages]
+skipped = {version = "*", markers = "platform_system == 'Darwin'"}
+""",
+    )
+    assert lockfile["default"]["skipped"]["version"] == "==1.0"
+    pin = lockfile["develop"]["skipped"]
+    assert pin["version"] == "==2.0"
+    assert pin["markers"] == "platform_system == 'Darwin'"
+    assert pin["hashes"]
+
+
+def test_pin_accepts_a_wheel_for_a_later_patch_release(lock, local_package_server):
+    root, _ = local_package_server
+    target = "win_amd64" if OTHER == "win32" else "macosx_11_0_arm64"
+    _add_packages(root, [_package("skipped", "1.0", tag=f"cp311-cp311-{target}")])
+    page = root / "skipped" / "index.html"
+    page.write_text(
+        page.read_text().replace("<a href", '<a data-requires-python="&gt;=3.11.4" href')
+    )
+
+    lockfile, pylock = lock(
+        [],
+        f"""
+[packages]
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}' and python_version == '3.11'"}}
+""",
+        "use_pylock = true",
+    )
+    pin = lockfile["default"]["skipped"]
+    assert pin["version"] == "==1.0"
+    assert pin["hashes"]
+    assert [(p["name"], p["version"]) for p in pylock.packages] == [("skipped", "1.0")]
 
 
 def test_missing_package_does_not_fail_the_lock(lock):
