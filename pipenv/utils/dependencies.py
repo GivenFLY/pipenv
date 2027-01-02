@@ -43,7 +43,7 @@ from pipenv.patched.pip._vendor.packaging.markers import (
     Variable,
 )
 from pipenv.patched.pip._vendor.packaging.requirements import Requirement
-from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
+from pipenv.patched.pip._vendor.packaging.utils import InvalidName, canonicalize_name
 from pipenv.patched.pip._vendor.packaging.version import InvalidVersion, Version, parse
 
 if TYPE_CHECKING:
@@ -64,7 +64,6 @@ from pipenv.utils.requirements import redact_auth_from_url
 # that branch.
 from .constants import (
     INSTALLABLE_EXTENSIONS,
-    RELEVANT_PROJECT_FILES,
     REMOTE_SCHEMES,
     VCS_LIST,
     VCS_SCHEMES,
@@ -981,167 +980,76 @@ def convert_deps_to_pip(
 
 
 def parse_metadata_file(content: str):
-    """
-    Parse a METADATA file to get the package name.
-
-    Parameters:
-    content (str): Contents of the METADATA file.
-
-    Returns:
-    str: Name of the package or None if not found.
-    """
-
+    """Return the name in the headers of a METADATA or PKG-INFO file, or None."""
     for line in content.splitlines():
-        if line.startswith("Name:"):
-            # The space after the colon is optional in hand-written metadata;
-            # "Name:pypa" must be parsed rather than raising IndexError.
-            name = line.split(":", 1)[1].strip()
-            if name:
-                return name
-
+        if not line:
+            break  # The description follows. It can contain a "Name:" line, too.
+        field, _, value = line.partition(":")
+        if field.lower() == "name" and value.strip():
+            return value.strip()
     return None
 
 
-def parse_pkginfo_file(content: str):
-    """
-    Parse a PKG-INFO file to get the package name.
-
-    Parameters:
-    content (str): Contents of the PKG-INFO file.
-
-    Returns:
-    str: Name of the package or None if not found.
-    """
-    for line in content.splitlines():
-        if line.startswith("Name:"):
-            # Same as parse_metadata_file: tolerate a missing space.
-            name = line.split(":", 1)[1].strip()
-            if name:
-                return name
-
-    return None
+def _is_setup_call(node):
+    func = node.func if isinstance(node, ast.Call) else None
+    return getattr(func, "id", None) == "setup" or getattr(func, "attr", None) == "setup"
 
 
-def _setup_string(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
-def _update_setup_dict(values, mapping):
-    """Keep only string values still known after a dictionary update."""
-    if not isinstance(mapping, ast.Dict):
-        values.clear()
-        return
-    for key, value in zip(mapping.keys, mapping.values, strict=True):
-        name = _setup_string(key)
-        if name is None:  # An unpack or computed key can replace any earlier value.
-            values.clear()
-        else:
-            values[name] = _setup_string(value)
+def _binds_name(node, name):
+    """Whether *node* can give the variable *name* a value."""
+    if isinstance(node, ast.Name):
+        return node.id == name and not isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name) in (name, "*")
+    if isinstance(node, ast.keyword):
+        return False
+    # Functions, classes, parameters, exception handlers and match patterns.
+    return name in (getattr(node, field, None) for field in ("name", "arg", "rest"))
 
 
 def parse_setup_file(content):
-    variables = {}
-    dict_variables = {}
+    """Return the name that a setup.py is certain to pass to ``setup()``.
+
+    An empty string means that it passes no name, and None that only running
+    the file can tell. Do not add rules that follow the program: a wrong name
+    is worse than none, because the caller can ask the build backend instead.
+    """
     try:
         tree = ast.parse(content)
-        # ast.walk is breadth-first. A later assignment must not precede an
-        # earlier update() or setup() call just because it is less nested.
-        nodes = (
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.Assign, ast.Delete, ast.AugAssign, ast.Call))
-        )
-        for node in sorted(nodes, key=lambda n: (n.lineno, n.col_offset)):
-            if isinstance(node, (ast.Assign, ast.Delete, ast.AugAssign)):
-                value = node.value if isinstance(node, ast.Assign) else None
-                targets = (
-                    [node.target] if isinstance(node, ast.AugAssign) else node.targets
-                )
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        variables.pop(target.id, None)
-                        dict_variables.pop(target.id, None)
-                        if isinstance(value, ast.Dict):
-                            _update_setup_dict(
-                                dict_variables.setdefault(target.id, {}), value
-                            )
-                        elif (literal := _setup_string(value)) is not None:
-                            variables[target.id] = literal
-                    elif isinstance(target, ast.Subscript) and isinstance(
-                        target.value, ast.Name
-                    ):
-                        values = dict_variables.setdefault(target.value.id, {})
-                        key = _setup_string(target.slice)
-                        if key is None:
-                            values.clear()
-                        else:
-                            values[key] = _setup_string(value)
-
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in dict_variables
-            ):
-                values = dict_variables[node.func.value.id]
-                if node.func.attr == "update":
-                    for arg in node.args:
-                        _update_setup_dict(values, arg)
-                    for kw in node.keywords:
-                        if kw.arg is None:
-                            _update_setup_dict(values, kw.value)
-                        else:
-                            values[kw.arg] = _setup_string(kw.value)
-                elif node.func.attr == "pop" and node.args:
-                    key = _setup_string(node.args[0])
-                    if key is None:
-                        values.clear()
-                    else:
-                        values.pop(key, None)
-                elif node.func.attr in ("clear", "popitem"):
-                    values.clear()
-
-            # Check function calls to extract the 'name' attribute from the setup function
-            if isinstance(node, ast.Call):
-                if (
-                    getattr(node.func, "id", "") == "setup"
-                    or isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setup"
-                ):
-                    for keyword in node.keywords:
-                        if keyword.arg == "name":
-                            # If it's a variable, retrieve its value
-                            if (
-                                isinstance(keyword.value, ast.Name)
-                                and keyword.value.id in variables
-                            ):
-                                return variables[keyword.value.id]
-                            # Otherwise, check if it's directly provided
-                            elif isinstance(keyword.value, ast.Constant) and isinstance(
-                                keyword.value.value, str
-                            ):
-                                return keyword.value.value
-                            # Handle name=about["__title__"] style definitions:
-                            # resolve the key against a statically known dict.
-                            # The usual exec()-filled about dict is not
-                            # statically known, so the name stays undetermined
-                            # (None) rather than the literal key "__title__".
-                            elif isinstance(keyword.value, ast.Subscript):
-                                if (
-                                    isinstance(keyword.value.value, ast.Name)
-                                    and isinstance(keyword.value.slice, ast.Constant)
-                                    and isinstance(keyword.value.slice.value, str)
-                                ):
-                                    name = dict_variables.get(
-                                        keyword.value.value.id, {}
-                                    ).get(keyword.value.slice.value)
-                                    if name:
-                                        return name
     except (ValueError, SyntaxError):
-        pass  # We will not exec unsafe code to determine the name pre-resolver
-
+        return None
+    nodes = list(ast.walk(tree))
+    calls = [node for node in nodes if _is_setup_call(node)]
+    if len(calls) != 1 or calls[0].args:
+        return None
+    func = calls[0].func
+    if isinstance(func, ast.Attribute):
+        if ast.unparse(func) not in ("setuptools.setup", "distutils.core.setup"):
+            return None
+    elif any(isinstance(n, ast.FunctionDef) and n.name == "setup" for n in nodes):
+        return None
+    arguments = {keyword.arg: keyword.value for keyword in calls[0].keywords}
+    if None in arguments:  # **kwargs
+        return None
+    if "name" not in arguments:
+        return ""
+    value = arguments["name"]
+    if isinstance(value, ast.Name):
+        name = value.id
+        if sum(_binds_name(node, name) for node in nodes) != 1:
+            return None
+        value = next(
+            (
+                node.value
+                for node in tree.body
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in getattr(node, "targets", None) or [node.target]
+                if isinstance(target, ast.Name) and target.id == name
+            ),
+            None,
+        )
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value or None
     return None
 
 
@@ -1149,160 +1057,118 @@ def parse_cfg_file(content):
     config = configparser.ConfigParser()
     try:
         config.read_string(content)
-    except configparser.Error:
-        # Malformed config files (missing section headers, duplicate options,
-        # bad indentation, ...) mean the name cannot be determined here;
-        # callers treat None as best-effort "not found".
-        return None
-    try:
         return config["metadata"]["name"]
-    except configparser.NoSectionError:
-        return None
-    except KeyError:
+    except (configparser.Error, KeyError):
         return None
 
 
 def parse_toml_file(content):
-    try:
-        toml_dict = tomllib.loads(content)
-    except tomllib.TOMLDecodeError:
-        # Malformed pyproject.toml - the name cannot be determined here.
-        return None
-    project = toml_dict.get("project")
-    if isinstance(project, dict):
-        name = project.get("name")
-        if isinstance(name, str):
-            return name
+    """Return the name in a pyproject.toml, or None.
 
-    tool = toml_dict.get("tool")
-    poetry = tool.get("poetry") if isinstance(tool, dict) else None
-    if isinstance(poetry, dict):
-        name = poetry.get("name")
-        if isinstance(name, str):
-            return name
-
-    return None
-
-
-def _project_metadata_files(names, subdirectory=None):
-    """Return the archive members that can name the project to install.
-
-    Only files in the project root and metadata in an ``.egg-info`` or
-    ``.dist-info`` directory there, or in ``src``, count. Nested projects
-    (examples, tests) have names of their own. As for pip, the root is the
-    top-level folder when the archive holds just one, plus *subdirectory*.
+    An empty string means that setup.py or setup.cfg can have the name.
     """
-    paths = [(name, PurePosixPath(name).parts) for name in names]
-    top_levels = {parts[0] for _, parts in paths if parts}
+    try:
+        pyproject = tomllib.loads(content)
+    except tomllib.TOMLDecodeError:
+        return None
+
+    def table(parent, key):
+        value = parent.get(key, {})
+        return value if isinstance(value, dict) else {}
+
+    if "project" in pyproject:
+        name = table(pyproject, "project").get("name")
+        return name if isinstance(name, str) else None
+    backend = str(table(pyproject, "build-system").get("build-backend", "setuptools"))
+    if backend.startswith("poetry"):
+        name = table(table(pyproject, "tool"), "poetry").get("name")
+        return name if isinstance(name, str) else None
+    return "" if backend.startswith("setuptools") else None
+
+
+def _find_project_name(read):
+    """Return the name that the files of a source tree state, or None if unsure.
+
+    *read* returns the content of a file in the project's root, or None.
+    """
+
+    def read_text(filename):
+        content = read(filename)
+        # Other fields can have a different encoding. _valid_name() rejects a
+        # name with a replacement character.
+        return None if content is None else content.decode(errors="replace")
+
+    if (pkg_info := read_text("PKG-INFO")) is not None:
+        if name := parse_metadata_file(pkg_info):
+            return _valid_name(name)
+    if (pyproject := read_text("pyproject.toml")) is not None:
+        name = parse_toml_file(pyproject)
+        if name != "":
+            return _valid_name(name)
+    # Pass bytes so that ast.parse honors a BOM or an encoding declaration.
+    if (setup_py := read("setup.py")) is not None:
+        name = parse_setup_file(setup_py)
+        if name != "":  # setuptools prefers it to the name in setup.cfg.
+            return _valid_name(name)
+    setup_cfg = read_text("setup.cfg")
+    return None if setup_cfg is None else _valid_name(parse_cfg_file(setup_cfg))
+
+
+def _valid_name(name):
+    try:
+        canonicalize_name(name or "", validate=True)
+    except InvalidName:
+        return None
+    return name
+
+
+def _find_archive_name(names, read, subdirectory=None):
+    """Return the name of the project in an archive with the members *names*.
+
+    As for pip, the root is the top-level folder when the archive holds just
+    one, plus *subdirectory*.
+    """
+    members = {PurePosixPath(name).parts: name for name in names}
+    for parts, name in members.items():
+        if len(parts) == 2 and parts[0].endswith(".dist-info") and parts[1] == "METADATA":
+            return _valid_name(parse_metadata_file(read(name).decode(errors="replace")))
+    top_levels = {parts[0] for parts in members if parts}
     root = tuple(top_levels) if len(top_levels) == 1 else ()
     root += PurePosixPath(subdirectory or "").parts
-    result = []
-    for name, parts in paths:
-        if len(parts) <= len(root) or parts[: len(root)] != root:
-            continue
-        *parents, filename = parts[len(root) :]
-        if (not parents and filename in RELEVANT_PROJECT_FILES) or (
-            parents
-            and parents[:-1] in ([], ["src"])
-            and parents[-1].endswith((".egg-info", ".dist-info"))
-            and filename in ("METADATA", "PKG-INFO")
-        ):
-            result.append((len(parents), name))
-    # The root's own files first; metadata committed below it can be outdated.
-    return [name for _, name in sorted(result, key=lambda item: item[0])]
+
+    def read_from_root(filename):
+        member = members.get((*root, filename))
+        return None if member is None else read(member)
+
+    return _find_project_name(read_from_root)
 
 
 def find_package_name_from_tarball(tarball_filepath, subdirectory=None):
-    if tarball_filepath.startswith("file://") and os.name != "nt":
-        tarball_filepath = tarball_filepath[7:]
-    with tarfile.open(tarball_filepath, "r") as tar_ref:
-        for filename in _project_metadata_files(tar_ref.getnames(), subdirectory):
-            with tar_ref.extractfile(filename) as file:
-                possible_name = find_package_name_from_filename(filename, file)
-                if possible_name:
-                    return possible_name
-    return None
+    with tarfile.open(tarball_filepath) as archive:
+
+        def read(name):
+            file = archive.extractfile(name)
+            return file.read() if file else None
+
+        return _find_archive_name(archive.getnames(), read, subdirectory)
 
 
 def find_package_name_from_zipfile(zip_filepath, subdirectory=None):
-    if zip_filepath.startswith("file://") and os.name != "nt":
-        zip_filepath = zip_filepath[7:]
-    with zipfile.ZipFile(zip_filepath, "r") as zip_ref:
-        for filename in _project_metadata_files(zip_ref.namelist(), subdirectory):
-            with zip_ref.open(filename) as file:
-                possible_name = find_package_name_from_filename(file.name, file)
-                if possible_name:
-                    return possible_name
-    return None
+    with zipfile.ZipFile(zip_filepath) as archive:
+        return _find_archive_name(archive.namelist(), archive.read, subdirectory)
 
 
 def find_package_name_from_directory(directory):
-    parsed_url = urlparse(directory)
-    # On Windows, urlparse interprets 'C:\path' as scheme='c', path='\path'
-    # We need to detect this case and use the original directory string
-    if parsed_url.scheme and len(parsed_url.scheme) == 1 and os.name == "nt":
-        # Single-letter scheme on Windows is likely a drive letter (C:, D:, etc.)
-        directory_path = Path(directory)
-    elif parsed_url.scheme:
-        directory_path = Path(parsed_url.path)
-    else:
-        directory_path = Path(directory)
+    root = Path(directory)
 
-    # Handle egg fragment for direct dependencies
-    if "#egg=" in str(directory_path):
-        expected_name = str(directory_path).split("#egg=")[1]
-        return expected_name
-
-    # Windows path normalization for file:// URLs
-    directory_str = str(directory_path)
-    if os.name == "nt":
-        if directory_str.startswith("\\") and (
-            ":\\" in directory_str or ":/" in directory_str
-        ):
-            directory_path = Path(directory_str[1:])
-        if directory_str.startswith("\\\\"):
-            directory_path = Path(directory_str[1:])
-
-    # Metadata files that can be found in .egg-info or .dist-info directories
-    # Note: setup.py, setup.cfg, and pyproject.toml are only checked in the root
-    # directory (via RELEVANT_PROJECT_FILES). We only recurse into .egg-info and
-    # .dist-info directories for METADATA/PKG-INFO files.
-    metadata_files = ("METADATA", "PKG-INFO")
+    def read(filename):
+        path = root / filename
+        return path.read_bytes() if path.is_file() else None
 
     try:
-        # Sort contents - files first, then directories
-        directory_contents = sorted(
-            directory_path.iterdir(), key=lambda x: (x.is_dir(), x.name)
-        )
-
-        for path in directory_contents:
-            if path.is_file():
-                if path.name.endswith(RELEVANT_PROJECT_FILES):
-                    with path.open("rb") as file:
-                        possible_name = find_package_name_from_filename(path.name, file)
-                        if possible_name:
-                            return possible_name
-            elif path.is_dir():
-                # Only recurse into .egg-info or .dist-info directories for metadata
-                # Do NOT recurse into other directories (e.g., tests/, src/) to avoid
-                # picking up setup() calls from test files or other non-project files
-                if path.name.endswith((".egg-info", ".dist-info")):
-                    for metadata_path in path.iterdir():
-                        if (
-                            metadata_path.is_file()
-                            and metadata_path.name in metadata_files
-                        ):
-                            with metadata_path.open("rb") as file:
-                                possible_name = find_package_name_from_filename(
-                                    metadata_path.name, file
-                                )
-                                if possible_name:
-                                    return possible_name
-    except (FileNotFoundError, PermissionError):
-        # Handle cases where the directory doesn't exist or isn't accessible
-        pass
-
-    return None
+        return _find_project_name(read)
+    except PermissionError:
+        return None  # The unreadable file could have a different name.
 
 
 def ensure_path_is_relative(file_path):
@@ -1500,42 +1366,6 @@ def determine_package_name(package: InstallRequirement):
         return req_name
     else:
         raise ValueError(f"Could not determine package name from {package}")
-
-
-def find_package_name_from_filename(filename, file):
-    # Extract basename to handle both full paths (from archives) and basenames (from directories)
-    basename = Path(filename).name
-
-    if basename == "METADATA":
-        content = file.read().decode()
-        possible_name = parse_metadata_file(content)
-        if possible_name:
-            return possible_name
-
-    if basename == "PKG-INFO":
-        content = file.read().decode()
-        possible_name = parse_pkginfo_file(content)
-        if possible_name:
-            return possible_name
-
-    if basename == "setup.py":
-        # Pass bytes so that ast.parse honors a BOM or an encoding declaration.
-        possible_name = parse_setup_file(file.read())
-        if possible_name:
-            return possible_name
-
-    if basename == "setup.cfg":
-        content = file.read().decode()
-        possible_name = parse_cfg_file(content)
-        if possible_name:
-            return possible_name
-
-    if basename == "pyproject.toml":
-        content = file.read().decode()
-        possible_name = parse_toml_file(content)
-        if possible_name:
-            return possible_name
-    return None
 
 
 def create_link(link: str) -> Link:
