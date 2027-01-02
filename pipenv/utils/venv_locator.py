@@ -102,25 +102,27 @@ class VenvLocator:
 
         Was ``Project.virtualenv_exists`` prior to T_D.4.
         """
-        venv_path = Path(self.location)
+        return self._has_shell_scripts() or self.lacks_shell_scripts
 
+    @property
+    def lacks_shell_scripts(self) -> bool:
+        """``True`` if the venv exists but no shell can source a script in it.
+
+        virtualenv omits the shell scripts when the filesystem encoding is not
+        UTF-8 and the path is not ASCII; it always writes activate_this.py.
+        """
+        return (
+            self.scripts_location / "activate_this.py"
+        ).is_file() and not self._has_shell_scripts()
+
+    def _has_shell_scripts(self) -> bool:
         scripts_dir = self.scripts_location
-
-        if venv_path.exists():
-            # existence of active.bat is dependent on the platform path prefix
-            # scheme, not platform itself. This handles special cases such as
-            # Cygwin/MinGW identifying as 'nt' platform, yet preferring a
-            # 'posix' path prefix scheme.
-            if scripts_dir.name == "Scripts":
-                activate_path = scripts_dir / "activate.bat"
-            else:
-                activate_path = scripts_dir / "activate"
-            # virtualenv omits the shell scripts when the filesystem encoding
-            # is not UTF-8 and the path is not ASCII; it always writes
-            # activate_this.py.
-            return activate_path.is_file() or (scripts_dir / "activate_this.py").is_file()
-
-        return False
+        # existence of active.bat is dependent on the platform path prefix
+        # scheme, not platform itself. This handles special cases such as
+        # Cygwin/MinGW identifying as 'nt' platform, yet preferring a
+        # 'posix' path prefix scheme.
+        name = "activate.bat" if scripts_dir.name == "Scripts" else "activate"
+        return (scripts_dir / name).is_file()
 
     # ---- venv path resolution --------------------------------------------
 

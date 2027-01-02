@@ -1,5 +1,6 @@
 """Pipenv on systems whose locale encoding is not UTF-8."""
 
+import contextlib
 import io
 import locale
 import os
@@ -11,6 +12,8 @@ from unittest import mock
 import pytest
 
 from pipenv import environments
+from pipenv.cli.command import cmd_activate
+from pipenv.routines.shell import do_shell
 from pipenv.utils import PipenvConsole, funktools, virtualenv
 from pipenv.utils.venv_locator import VenvLocator
 
@@ -89,6 +92,49 @@ def test_virtualenv_without_shell_scripts_exists(monkeypatch, tmp_path, script, 
     monkeypatch.setattr(VenvLocator, "scripts_location", scripts)
 
     assert VenvLocator(mock.Mock()).exists is exists
+
+
+@pytest.fixture
+def venv_without_shell_scripts(monkeypatch, tmp_path):
+    (tmp_path / "activate_this.py").touch()
+    monkeypatch.setattr(VenvLocator, "location", tmp_path)
+    monkeypatch.setattr(VenvLocator, "scripts_location", tmp_path)
+    project = mock.Mock()
+    project.s.PIPENV_SHELL_FANCY = False
+    project.venv_locator = VenvLocator(project)
+    return project
+
+
+def test_activate_refuses_a_missing_script(
+    monkeypatch, capsys, venv_without_shell_scripts
+):
+    monkeypatch.setattr("pipenv.utils.project.ensure_project", mock.Mock())
+    state = mock.Mock(project=venv_without_shell_scripts)
+
+    with pytest.raises(SystemExit) as error:
+        cmd_activate(mock.Mock(), state)
+
+    assert error.value.code == 1
+    out, stderr = capsys.readouterr()
+    assert out == ""
+    assert "pipenv run" in stderr
+
+
+@pytest.mark.parametrize("fancy", [False, True])
+def test_only_fancy_shell_works_without_scripts(
+    monkeypatch, venv_without_shell_scripts, fancy
+):
+    shell = mock.Mock()
+    monkeypatch.setattr("pipenv.routines.shell.ensure_project", mock.Mock())
+    monkeypatch.setattr("pipenv.shells.choose_shell", lambda project: shell)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+
+    expected = contextlib.nullcontext() if fancy else pytest.raises(SystemExit)
+    with expected:
+        do_shell(venv_without_shell_scripts, fancy=fancy)
+
+    assert shell.fork.called is fancy
+    assert not shell.fork_compat.called
 
 
 @pytest.mark.parametrize(
