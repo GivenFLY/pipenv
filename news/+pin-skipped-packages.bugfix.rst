@@ -6,3 +6,4 @@ If ``[packages]`` has a package only for another platform, another category that
 Pipenv checks the marker's platform and Python version against wheel tags before choosing a release.
 A package required by an active dependency keeps that dependency's markers.
 ``pipenv upgrade <package>`` leaves the pins of other packages alone.
+A partial lock keeps the version of such a package, and no longer reports the lock as out of date because of it.

@@ -502,12 +502,30 @@ def get_outdated_default_pins(project, lockfile):
     return sorted(names)
 
 
+def _is_required_by_another_package(project, entry, pin):
+    """Whether a pin is needed here although a marker excludes its Pipfile entry.
+
+    An active pin can also be from before the marker excluded the entry. Only a
+    direct requirement gets the default index in Pipfile.lock. With an explicit
+    index, or in pylock.toml, both have one: then assume that another package needs
+    it, because the pin must still constrain the other categories.
+    """
+    if not pin or not _is_excluded_by_marker(project, entry):
+        return False
+    if _is_excluded_by_marker(project, pin):
+        return False
+    return bool(
+        not pin.get("index") or entry.get("index") or project.lockfile.pylock_is_primary
+    )
+
+
 def get_retained_default_pins(project, lockfile):
     """The constraints for other categories while "default" stays as it is locked.
 
-    A resolved transitive dependency can inherit the marker of an inactive
-    direct requirement. Keep its artifact pin when both markers exclude it.
-    A skipped specifier without artifacts still falls back to the Pipfile.
+    A package can be required by another one although its own marker excludes it.
+    Its pin is then active, or has the same marker in an older lock. Keep both.
+    An outdated pin, or a skipped specifier without artifacts, falls back to the
+    Pipfile.
     """
     packages = project.pipfile.packages
     entries = {canonicalize_name(name): entry for name, entry in packages.items()}
@@ -517,7 +535,8 @@ def get_retained_default_pins(project, lockfile):
         if entry is not None:
             entry_excluded = _is_excluded_by_marker(project, entry)
             pin_excluded = _is_excluded_by_marker(project, pin)
-            if entry_excluded != pin_excluded:
+            required = _is_required_by_another_package(project, entry, pin)
+            if entry_excluded != pin_excluded and not required:
                 continue
             if pin_excluded and not pin.get("hashes"):
                 continue
@@ -716,7 +735,14 @@ def get_stale_names(project, lockfile, locked_sections, *, manifest_changed):
             )
         if not manifest_changed:
             continue
-        entries = project.pipfile.parsed.get(category, {})
+        entries = {
+            name: entry
+            for name, entry in project.pipfile.parsed.get(category, {}).items()
+            # The lock does not have the marker and version of such an entry.
+            if not _is_required_by_another_package(
+                project, entry, pins.get(canonicalize_name(name), {})
+            )
+        }
         replaced = default if section != "default" else {}
         names |= _get_unlocked_entries(project, entries, locked, default=replaced)
         for name, entry in entries.items():

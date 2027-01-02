@@ -1,5 +1,6 @@
 """Packages that their marker excludes here are pinned for other platforms."""
 
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -8,6 +9,7 @@ from pipenv.patched.pip._internal.index.package_finder import CandidateEvaluator
 from pipenv.patched.pip._internal.models.candidate import InstallationCandidate
 from pipenv.patched.pip._internal.models.link import Link
 from pipenv.resolver.schema import LockedRequirement
+from pipenv.routines.update import _is_required_by_another_package
 from pipenv.utils import skipped
 
 ENVIRONMENT = skipped._target_environment("3.13.1")
@@ -157,3 +159,35 @@ def test_normalize_version(version, expected):
 )
 def test_other_entries_are_not_pinned(fields):
     assert not skipped._needs_pin(LockedRequirement(name="pkg", **fields), ENVIRONMENT)
+
+
+@pytest.mark.parametrize(
+    ("entry", "pin", "pylock", "expected"),
+    [
+        ({"markers": ELSEWHERE}, {"version": "==1.0"}, False, True),
+        ({"markers": ELSEWHERE}, {}, False, False),
+        (
+            {"markers": ELSEWHERE},
+            {"version": "==1.0", "markers": ELSEWHERE},
+            False,
+            False,
+        ),
+        ({"markers": "python_version >= '3'"}, {"version": "==1.0"}, False, False),
+        ("*", {"version": "==1.0"}, False, False),
+        # A direct requirement that was locked before it got the marker.
+        ({"markers": ELSEWHERE}, {"version": "==1.0", "index": "pypi"}, False, False),
+        ({"markers": ELSEWHERE}, {"version": "==1.0", "index": "pypi"}, True, True),
+        (
+            {"markers": ELSEWHERE, "index": "pypi"},
+            {"version": "==1.0", "index": "pypi"},
+            False,
+            True,
+        ),
+    ],
+)
+def test_is_required_by_another_package(entry, pin, pylock, expected):
+    lockfile = SimpleNamespace(
+        _pylock_marker_environment=lambda: ENVIRONMENT, pylock_is_primary=pylock
+    )
+    project = SimpleNamespace(lockfile=lockfile)
+    assert _is_required_by_another_package(project, entry, pin) is expected

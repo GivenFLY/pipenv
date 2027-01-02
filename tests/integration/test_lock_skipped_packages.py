@@ -2,6 +2,7 @@
 
 import shutil
 import sys
+import tomllib
 from hashlib import sha256
 
 import pytest
@@ -14,6 +15,18 @@ pytestmark = [pytest.mark.lock, pytest.mark.markers]
 OTHER = "darwin" if sys.platform == "win32" else "win32"
 
 
+def _add_packages(index, packages):
+    for args, kwargs in packages:
+        wheel = add_to_index(index, *args, **kwargs)
+        # pylock.toml needs the hashes from the index.
+        page = wheel.with_name("index.html")
+        for file in wheel.parent.glob("*.whl"):
+            digest = sha256(file.read_bytes()).hexdigest()
+            link = f'href="{file.name}"'
+            hashed = f'href="{file.name}#sha256={digest}"'
+            page.write_text(page.read_text().replace(link, hashed))
+
+
 @pytest.fixture(params=["pip", "pure-python", "uv"])
 def lock(request, pipenv_instance_pypi, local_package_server, tmp_path, monkeypatch):
     if request.param == "uv" and shutil.which("uv") is None:
@@ -21,26 +34,15 @@ def lock(request, pipenv_instance_pypi, local_package_server, tmp_path, monkeypa
     monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "cache"))
     index, url = local_package_server
 
-    def add(packages):
-        for args, kwargs in packages:
-            wheel = add_to_index(index, *args, **kwargs)
-            # pylock.toml needs the hashes from the index.
-            page = wheel.with_name("index.html")
-            for file in wheel.parent.glob("*.whl"):
-                digest = sha256(file.read_bytes()).hexdigest()
-                link = f'href="{file.name}"'
-                hashed = f'href="{file.name}#sha256={digest}"'
-                page.write_text(page.read_text().replace(link, hashed))
-
     def run(packages, sections, settings="", *, released=(), command=None):
-        add(packages)
+        _add_packages(index, packages)
         with pipenv_instance_pypi(index_url=url) as p:
             source = p.pipfile_path.read_text().partition("[packages]")[0]
             p.pipfile_path.write_text(f"{source}\n{sections}\n[pipenv]\n{settings}\n")
             result = p.pipenv(f"lock --resolver {request.param}")
             assert result.returncode == 0, result.stderr
             if command:
-                add(released)
+                _add_packages(index, released)
                 # Do not read the index pages from before the release.
                 monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "new-cache"))
                 monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "new-uv-cache"))
@@ -264,3 +266,69 @@ skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
     assert package["version"] == expected
     digests = {f"sha256:{wheel['hashes']['sha256']}" for wheel in package["wheels"]}
     assert digests == set(locked["skipped"]["hashes"])
+
+
+@pytest.mark.parametrize(
+    ("version", "index", "settings"),
+    [
+        ("*", "", ""),
+        ("==2.0", "", ""),
+        ("*", ', index = "{name}"', ""),
+        ("*", "", 'lock_format = "pylock"'),
+    ],
+    ids=["any-version", "other-version", "explicit-index", "pylock"],
+)
+def test_partial_lock_follows_a_pin_that_another_package_needs(
+    pipenv_instance_pypi,
+    local_package_server,
+    tmp_path,
+    monkeypatch,
+    version,
+    index,
+    settings,
+):
+    monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "cache"))
+    root, url = local_package_server
+    packages = [
+        _package("skipped", "1.0"),
+        _package("skipped", "2.0"),
+        _package("parent", "1.0", requires=["skipped<2"]),
+        _package("consumer", "1.0", requires=["skipped"]),
+        _package("consumer", "2.0", requires=["skipped>=2"]),
+    ]
+    _add_packages(root, packages)
+    with pipenv_instance_pypi(index_url=url) as p:
+        source = p.pipfile_path.read_text().partition("[packages]")[0]
+        name = tomllib.loads(source)["source"][0]["name"]
+        pipfile = f"""{source}
+[pipenv]
+{settings}
+[packages]
+parent = "*"
+skipped = {{version = "{version}", markers = "sys_platform == '{OTHER}'"{index.format(name=name)}}}
+"""
+        p.pipfile_path.write_text(pipfile)
+        result = p.pipenv("lock")
+        assert result.returncode == 0, result.stderr
+        p.pipfile_path.write_text(f'{pipfile}[dev-packages]\nconsumer = "*"\n')
+        result = p.pipenv("lock --categories dev-packages")
+        assert result.returncode == 0, result.stderr
+        result = p.pipenv("verify")
+        assert result.returncode == 0, result.stderr
+        if settings:
+            pylock = PylockFile.from_path(p.pipfile_path.parent / "pylock.toml")
+            versions = {
+                package["name"]: package["version"] for package in pylock.packages
+            }
+        else:
+            versions = {
+                name: pin["version"]
+                for section in ("default", "develop")
+                for name, pin in p.lockfile[section].items()
+            }
+    # consumer 2.0 does not work with the locked version of skipped.
+    assert {name: version.removeprefix("==") for name, version in versions.items()} == {
+        "parent": "1.0",
+        "skipped": "1.0",
+        "consumer": "1.0",
+    }
