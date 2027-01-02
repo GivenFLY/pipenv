@@ -148,3 +148,32 @@ def test_default_spinner_fits_stdout(monkeypatch, encoding, spinner):
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding=encoding))
 
     assert environments.Setting().PIPENV_SPINNER == spinner
+
+
+def test_console_escapes_text_for_legacy_windows_consoles(monkeypatch):
+    # On a Windows console without VT support, Rich writes the segments
+    # directly instead of rendering them to one string first.
+    from pipenv.patched.pip._vendor.rich import console as rich_console
+
+    written = []
+    package = "pipenv.patched.pip._vendor.rich"
+    monkeypatch.setitem(
+        sys.modules,
+        f"{package}._win32_console",
+        types.SimpleNamespace(LegacyWindowsTerm=lambda file: file),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{package}._windows_renderer",
+        types.SimpleNamespace(
+            legacy_windows_render=lambda buffer, term: written.extend(buffer)
+        ),
+    )
+    monkeypatch.setattr(rich_console, "WINDOWS", True)
+    monkeypatch.setattr(rich_console, "get_fileno", lambda file: 1)
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    console = PipenvConsole(file=stdout, highlight=False, legacy_windows=True)
+
+    console.print("José 数", style="bold")
+
+    assert "".join(segment.text for segment in written) == "José \\u6570\n"
