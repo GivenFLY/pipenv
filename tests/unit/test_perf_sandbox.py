@@ -157,3 +157,20 @@ def test_read_only_virtualenv_seed_cache(tmp_path, fixture):
         seed.chmod(0o555)
         box.reset("install-cold")
         assert not seed.exists()
+
+
+def test_read_only_files_are_removed(tmp_path, fixture):
+    # Windows refuses to delete these, unlike POSIX. virtualenv has them in its cache.
+    with Sandbox(tmp_path / "trial", fixture, "pip") as box:
+        box.reset("lock-cold")
+        image = box.cache / "virtualenv" / "image"
+        image.mkdir(parents=True)
+        seed = image / "METADATA"
+        seed.write_text("seed")
+        seed.chmod(0o444)
+        box.reset("lock-cold")
+        assert not image.exists()
+        image.mkdir(parents=True)
+        seed.write_text("seed")
+        seed.chmod(0o444)
+    assert not box.root.exists()
