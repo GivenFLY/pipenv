@@ -1242,6 +1242,45 @@ def _follow_default_pins(project, default, pins):
     return {**pins, **followed}
 
 
+def _keep_unnamed_pins_for_other_platforms(project, packages, old, result, skip):
+    """Keep the locked version of each package that the user did not name.
+
+    This is for direct dependencies that a marker excludes here. The resolver does
+    not see them, so a preference for their locked version has no effect.
+    """
+    specs = {canonicalize_name(name): spec for name, spec in packages.items()}
+    old = {canonicalize_name(name): pin for name, pin in old.items()}
+    new = {canonicalize_name(name): pin for name, pin in result.items()}
+    changed = {
+        name
+        for name in (old.keys() & new.keys()) - skip
+        if new[name].get("markers")
+        and new[name].get("version") != old[name].get("version")
+    }
+    if not changed:
+        return result  # Finding the active pins starts another Python.
+    active_old, active_new = _get_active_pins(project, old, new)
+    changed -= active_old.keys() | active_new.keys()
+    kept = dict(result)
+    for name, entry in result.items():
+        key = canonicalize_name(name)
+        if key not in changed:
+            continue
+        pin = old[key]
+        spec = specs.get(key)
+        specifier = spec.get("version") if isinstance(spec, Mapping) else spec
+        if (
+            pin.get("hashes")
+            and is_exact_version(pin.get("version"))
+            and entry.get("version")
+            and entry.get("index") == pin.get("index")
+            and isinstance(specifier, str)
+            and not _contradicts_specifier(specifier, pin["version"])
+        ):
+            kept[name] = {**entry, "version": pin["version"], "hashes": pin["hashes"]}
+    return kept
+
+
 def _keep_pins_for_other_platforms(project, old, new):
     """Keep what a section, which the user did not name, has for other platforms.
 
@@ -1411,11 +1450,18 @@ def _resolve_and_update_lockfile(
         result = _retain_pins(
             resolve, complete_packages, full_lock_resolution, fixed, preferred
         )
-        final = {canonicalize_name(k): v for k, v in result.items() if v}
-        if not requested_packages[pipfile_category]:
-            result = _keep_pins_for_other_platforms(project, lockfile[category], result)
-            final = {canonicalize_name(k): v for k, v in result.items() if v}
         explicit = _get_explicit_names(package_args, requested_packages[pipfile_category])
+        if requested_packages[pipfile_category]:
+            result = _keep_unnamed_pins_for_other_platforms(
+                project,
+                complete_packages,
+                lockfile[category],
+                result,
+                explicit | requested | set(map(canonicalize_name, edited)),
+            )
+        else:
+            result = _keep_pins_for_other_platforms(project, lockfile[category], result)
+        final = {canonicalize_name(k): v for k, v in result.items() if v}
         others = old.keys() - explicit
         changed = sorted(
             name

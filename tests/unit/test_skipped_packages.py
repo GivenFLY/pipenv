@@ -13,8 +13,13 @@ ENVIRONMENT = skipped._target_environment("3.13.1")
 ELSEWHERE = "sys_platform == 'elsewhere'"
 
 
-def _candidate(version, requires_python=None, yanked=False):
-    link = SimpleNamespace(requires_python=requires_python, is_yanked=yanked)
+def _candidate(version, requires_python=None, yanked=False, platform=None):
+    link = SimpleNamespace(
+        requires_python=requires_python,
+        is_yanked=yanked,
+        is_wheel=platform is not None,
+        filename=f"pkg-{version}-cp311-cp311-{platform}.whl",
+    )
     return SimpleNamespace(version=Version(version), link=link)
 
 
@@ -38,6 +43,7 @@ def _resolver(*candidates):
         (f"{ELSEWHERE} or python_version < '3.10'", "3.13.1"),
         (f"({ELSEWHERE} or os_name == 'x') and python_version == '3.14'", "3.14.0"),
         ("'3.11' == python_version", "3.11.0"),
+        ("python_full_version == '3.11.4'", "3.11.4"),
         ("python_version < '2'", None),
     ],
 )
@@ -57,6 +63,44 @@ def test_pin_uses_the_newest_usable_version():
     assert pinned.version == "==2.0"
     assert pinned.hashes == ("sha256:a", "sha256:b")
     assert pinned.markers == entry.markers
+
+
+INTEL_MAC = "sys_platform == 'darwin' and platform_machine == 'x86_64'"
+
+
+@pytest.mark.parametrize(
+    ("markers", "platform", "expected"),
+    [
+        ("sys_platform == 'win32'", "win_amd64", True),
+        ("sys_platform == 'win32'", "win32", True),
+        ("sys_platform == 'win32'", "any", True),
+        ("sys_platform == 'win32'", "manylinux_2_17_x86_64.manylinux2014_x86_64", False),
+        ("platform_system == 'Windows'", "macosx_11_0_arm64", False),
+        ("os_name == 'nt' and platform_machine == 'ARM64'", "win_amd64", False),
+        (INTEL_MAC, "macosx_11_0_arm64", False),
+        (INTEL_MAC, "macosx_10_9_x86_64", True),
+        (INTEL_MAC, "macosx_10_9_universal2", True),
+        ("sys_platform != 'linux'", "musllinux_1_2_aarch64", False),
+        ("sys_platform == 'win32' or sys_platform == 'linux'", "linux_x86_64", True),
+        ("python_version < '3.12'", "win_amd64", True),
+        ("sys_platform == 'freebsd14'", "freebsd_14_0_release_amd64", True),
+    ],
+)
+def test_supports_platform(markers, platform, expected):
+    link = _candidate("1.0", platform=platform).link
+    assert skipped._supports_platform(link, markers) is expected
+
+
+def test_pin_needs_a_file_for_the_platform():
+    entry = LockedRequirement(name="pkg", version="*", markers=INTEL_MAC)
+    old = _candidate("1.0", platform="macosx_10_9_x86_64")
+    new = _candidate("2.0", platform="macosx_11_0_arm64")
+    sdist = _candidate("3.0")
+    assert skipped._pin(_resolver(old, new), entry, None, ENVIRONMENT).version == "==1.0"
+    assert skipped._pin(_resolver(new), entry, None, ENVIRONMENT) is None
+    assert (
+        skipped._pin(_resolver(new, sdist), entry, None, ENVIRONMENT).version == "==3.0"
+    )
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,7 @@ def lock(request, pipenv_instance_pypi, local_package_server, tmp_path, monkeypa
     monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "cache"))
     index, url = local_package_server
 
-    def run(packages, sections, settings=""):
+    def add(packages):
         for args, kwargs in packages:
             wheel = add_to_index(index, *args, **kwargs)
             # pylock.toml needs the hashes from the index.
@@ -31,11 +31,21 @@ def lock(request, pipenv_instance_pypi, local_package_server, tmp_path, monkeypa
                 link = f'href="{file.name}"'
                 hashed = f'href="{file.name}#sha256={digest}"'
                 page.write_text(page.read_text().replace(link, hashed))
+
+    def run(packages, sections, settings="", *, released=(), command=None):
+        add(packages)
         with pipenv_instance_pypi(index_url=url) as p:
             source = p.pipfile_path.read_text().partition("[packages]")[0]
             p.pipfile_path.write_text(f"{source}\n{sections}\n[pipenv]\n{settings}\n")
             result = p.pipenv(f"lock --resolver {request.param}")
             assert result.returncode == 0, result.stderr
+            if command:
+                add(released)
+                # Do not read the index pages from before the release.
+                monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "new-cache"))
+                monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "new-uv-cache"))
+                result = p.pipenv(f"{command} --resolver {request.param}")
+                assert result.returncode == 0, result.stderr
             pylock = p.pipfile_path.parent / "pylock.toml"
             return p.lockfile, PylockFile.from_path(pylock) if pylock.exists() else None
 
@@ -152,3 +162,47 @@ missing = {{version = ">=5", sys_platform = "== '{OTHER}'"}}
     )
     assert lockfile["default"]["missing"]["version"] == ">=5"
     assert lockfile["default"]["other"]["version"] == "==1.0"
+
+
+def test_pin_has_a_file_for_the_platform_of_the_marker(lock):
+    here, other = "manylinux_2_17_x86_64", "win_amd64"
+    if OTHER == "darwin":
+        here, other = "win_amd64", "macosx_11_0_arm64"
+    lockfile, _ = lock(
+        [
+            _package("skipped", "1.0", tag=f"py3-none-{other}"),
+            _package("skipped", "2.0", tag=f"py3-none-{here}"),
+        ],
+        f"""
+[packages]
+skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
+""",
+    )
+    assert lockfile["default"]["skipped"]["version"] == "==1.0"
+    assert lockfile["default"]["skipped"]["hashes"]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [("upgrade other", "1.0"), ("upgrade skipped", "1.1"), ("update --lock-only", "1.1")],
+)
+def test_upgrade_moves_only_named_packages(lock, command, expected):
+    names = ("skipped", "other")
+    lockfile, pylock = lock(
+        [_package(name, "1.0") for name in names],
+        f"""
+[packages]
+other = "*"
+skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
+""",
+        "use_pylock = true",
+        released=[_package(name, "1.1") for name in names],
+        command=command,
+    )
+    locked = lockfile["default"]
+    assert locked["skipped"]["version"] == f"=={expected}"
+    assert locked["other"]["version"] == ("==1.0" if "skipped" in command else "==1.1")
+    [package] = [p for p in pylock.packages if p["name"] == "skipped"]
+    assert package["version"] == expected
+    digests = {f"sha256:{wheel['hashes']['sha256']}" for wheel in package["wheels"]}
+    assert digests == set(locked["skipped"]["hashes"])

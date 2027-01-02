@@ -7,6 +7,7 @@ package, so its entry still needs an exact version and hashes.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -26,7 +27,7 @@ from pipenv.patched.pip._vendor.packaging.version import InvalidVersion, Version
 from pipenv.utils import err
 
 if TYPE_CHECKING:
-    from pipenv.resolver.schema import LockedRequirement, ResolvedDeps, ResolverRequest
+    from pipenv.resolver.schema import LockedRequirement, ResolverRequest
 
 _PYTHON_VARIABLES = {"python_version", "python_full_version"}
 # Python versions to look for when a marker excludes the target Python.
@@ -50,23 +51,75 @@ def _is_excluded(markers: str | None, environment: Mapping[str, Any]) -> bool:
         return False
 
 
-def _python_clauses_hold(nodes: Any, environment: Mapping[str, Any]) -> bool:
-    """Evaluate only the Python clauses of a parsed marker; others count as true."""
+def _clauses_hold(
+    nodes: Any, variables: set[str], environment: Mapping[str, Any]
+) -> bool:
+    """Evaluate only the clauses with these variables; others count as true."""
     groups: list[list[bool]] = [[]]
     for node in nodes:
         if node == "or":
             groups.append([])
         elif isinstance(node, list):
-            groups[-1].append(_python_clauses_hold(node, environment))
+            groups[-1].append(_clauses_hold(node, variables, environment))
         elif isinstance(node, tuple):
             names = {part.value for part in node if isinstance(part, Variable)}
             groups[-1].append(
-                not names & _PYTHON_VARIABLES
+                not names & variables
                 or Marker(" ".join(part.serialize() for part in node)).evaluate(
                     dict(environment)
                 )
             )
     return any(all(group) for group in groups)
+
+
+def _python_clauses_hold(nodes: Any, environment: Mapping[str, Any]) -> bool:
+    return _clauses_hold(nodes, _PYTHON_VARIABLES, environment)
+
+
+def _wheel_platforms(tag: str) -> list[dict[str, str]] | None:
+    """The marker values where a wheel platform tag installs, or None if unknown."""
+    if tag == "win32" or tag.startswith("win_"):
+        system = {"sys_platform": "win32", "platform_system": "Windows", "os_name": "nt"}
+        machines = {"win32": ["x86"], "win_amd64": ["AMD64"], "win_arm64": ["ARM64"]}
+        found = machines.get(tag)
+    elif match := re.fullmatch(r"macosx_\d+_\d+_(\w+)", tag):
+        system = {
+            "sys_platform": "darwin",
+            "platform_system": "Darwin",
+            "os_name": "posix",
+        }
+        fat = {"universal2": ["arm64", "x86_64"], "intel": ["x86_64", "i386"]}
+        found = fat.get(match[1], [match[1]])
+    elif match := re.fullmatch(
+        r"(?:linux|manylinux(?:1|2010|2014|_\d+_\d+)|musllinux_\d+_\d+)_(\w+)", tag
+    ):
+        system = {
+            "sys_platform": "linux",
+            "platform_system": "Linux",
+            "os_name": "posix",
+        }
+        found = [match[1]]
+    else:
+        return None
+    return (
+        [{**system, "platform_machine": machine} for machine in found] if found else None
+    )
+
+
+def _supports_platform(link: Any, markers: str) -> bool:
+    """Whether a file can be installed on a platform that the marker allows."""
+    if not link.is_wheel:
+        return True
+    from pipenv.patched.pip._internal.models.wheel import Wheel
+
+    nodes = Marker(markers)._markers
+    for tag in {tag.platform for tag in Wheel(link.filename).file_tags}:
+        platforms = _wheel_platforms(tag)
+        if platforms is None or any(
+            _clauses_hold(nodes, set(platform), platform) for platform in platforms
+        ):
+            return True  # This includes "any", and tags that are not known here.
+    return False
 
 
 def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | None:
@@ -84,8 +137,10 @@ def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | No
         version = Version(python_version)
         return abs(version.major - target.major), abs(version.minor - target.minor)
 
-    for python_version in sorted(_PYTHON_VERSIONS, key=distance):
-        full_version = f"{python_version}.0"
+    # A marker can also allow only a certain patch release.
+    named = re.findall(r"\b\d+\.\d+\.\d+\b", markers)
+    versions = [*(f"{version}.0" for version in _PYTHON_VERSIONS), *named]
+    for full_version in sorted(versions, key=distance):
         if _python_clauses_hold(nodes, _target_environment(full_version)):
             return full_version
     return None
@@ -145,14 +200,16 @@ def _pin(
         python = _python_for_marker(entry.markers or "", environment)
         if python is None:
             return None
-        # Wheels for another platform are fine here, so this finder does not
-        # check the compatibility. Only Requires-Python has to be checked.
+        # This finder does not check the compatibility with this platform. So
+        # check Requires-Python, and that the version has a file for a platform
+        # of the marker: the newest one may have dropped it.
         found = resolver.hash_finder.find_best_candidate(entry.name, specifier)
         versions = [
             candidate.version
             for candidate in found.applicable_candidates
             if not candidate.link.is_yanked
             and _supports_python(candidate.link.requires_python, python)
+            and _supports_platform(candidate.link, entry.markers or "")
         ]
         if not versions:
             return None
