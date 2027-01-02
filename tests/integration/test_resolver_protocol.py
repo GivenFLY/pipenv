@@ -9,14 +9,11 @@ compares against committed golden JSON fixtures under
 
 Capture strategy
 ----------------
-``pipenv lock`` is invoked via :func:`subprocess.run`, so we cannot
-monkey-patch ``tempfile.NamedTemporaryFile`` in-process to redirect the
-resolver's tempfiles.  Instead we set ``TMPDIR`` to a dedicated empty
-directory and rely on the fact that the parent creates these tempfiles
-with the distinctive prefixes ``pipenv-request-`` and
-``pipenv-response-`` (see ``pipenv/utils/resolver.py
-:: _run_resolver_subprocess``) and never deletes them.  After the lock
-returns we glob for those files and parse them.
+The parent deletes both tempfiles as soon as the resolver subprocess has
+finished, because the request contains the credentials of the sources.  A
+``sitecustomize.py`` on ``PYTHONPATH`` therefore copies them when that
+subprocess exits.  ``TMPDIR`` points to an empty directory, so that the test
+can also check that no file is left behind.
 
 Fixture regeneration
 --------------------
@@ -153,23 +150,19 @@ def _normalize_response(payload: dict) -> dict:
     return out
 
 
-def _find_unique(tmpdir: Path, prefix: str) -> Path:
-    """Return the single file under ``tmpdir`` whose name starts with
-    ``prefix``.  Raises if zero or multiple matches exist (the test
-    cannot disambiguate)."""
-    matches = sorted(tmpdir.glob(f"{prefix}*.json"))
-    if not matches:
-        raise AssertionError(
-            f"No file matching {prefix}*.json found under {tmpdir}. "
-            f"Contents: {sorted(p.name for p in tmpdir.iterdir())}"
-        )
-    if len(matches) > 1:
-        # Pick the latest by mtime — the resolver may run multiple times
-        # within one ``pipenv lock`` (once per category).  We pin the
-        # ``[packages]``-only case so usually there is exactly one match;
-        # take the most recent if multiple appear.
-        matches.sort(key=lambda p: p.stat().st_mtime)
-    return matches[-1]
+# Runs in every Python process of the lock; only the resolver subprocess has
+# these arguments.
+_CAPTURE_SITECUSTOMIZE = """\
+import atexit, shutil, sys
+
+def _capture():
+    for name in ("request", "response"):
+        if f"--{{name}}-file" in sys.argv:
+            path = sys.argv[sys.argv.index(f"--{{name}}-file") + 1]
+            shutil.copyfile(path, {capture_dir!r} + f"/{{name}}.json")
+
+atexit.register(_capture)
+"""
 
 
 @pytest.mark.lock
@@ -180,12 +173,20 @@ def test_resolver_protocol_lock_smoke(pipenv_instance_file_pypi, tmp_path, monke
     """
     capture_dir = tmp_path / "resolver_protocol_capture"
     capture_dir.mkdir()
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        _CAPTURE_SITECUSTOMIZE.format(capture_dir=str(capture_dir)), encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(site_dir), prepend=os.pathsep)
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
     # ``tempfile`` honours ``TMPDIR`` (POSIX) / ``TEMP`` / ``TMP``
     # (Windows).  Setting all three covers both worlds via env
     # inheritance through ``subprocess.run``.
-    monkeypatch.setenv("TMPDIR", str(capture_dir))
-    monkeypatch.setenv("TEMP", str(capture_dir))
-    monkeypatch.setenv("TMP", str(capture_dir))
+    monkeypatch.setenv("TMPDIR", str(temp_dir))
+    monkeypatch.setenv("TEMP", str(temp_dir))
+    monkeypatch.setenv("TMP", str(temp_dir))
 
     with pipenv_instance_file_pypi() as p:
         p.pipfile_path.write_text(_PIPFILE_TEMPLATE.format(index_url=p.index_url))
@@ -194,8 +195,9 @@ def test_resolver_protocol_lock_smoke(pipenv_instance_file_pypi, tmp_path, monke
             f"pipenv lock failed: stdout={c.stdout!r} stderr={c.stderr!r}"
         )
 
-    request_path = _find_unique(capture_dir, "pipenv-request-")
-    response_path = _find_unique(capture_dir, "pipenv-response-")
+    assert not list(temp_dir.glob("pipenv-re*.json"))
+    request_path = capture_dir / "request.json"
+    response_path = capture_dir / "response.json"
 
     actual_request = _normalize_request(json.loads(request_path.read_text()))
     actual_response = _normalize_response(json.loads(response_path.read_text()))

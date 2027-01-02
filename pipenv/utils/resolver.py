@@ -1808,9 +1808,7 @@ def _run_resolver_subprocess(
                 if c.returncode == 0:
                     # Clean exit but unparseable response — that's a
                     # real bug in the child; surface it.
-                    raise RuntimeError(
-                        f"Malformed resolver response file at {response_path}: {exc}"
-                    ) from exc
+                    raise RuntimeError(f"Malformed resolver response: {exc}") from exc
                 # Otherwise fall through to the legacy stderr-fallback
                 # below (the child crashed before writing a clean
                 # response).
@@ -1880,16 +1878,11 @@ def _run_resolver_subprocess(
             "Resolver subprocess crashed without producing a structured response."
         )
     finally:
-        # Leave the tempfiles on disk for post-mortem inspection only on
-        # the failure paths above — on the success path we clean both up.
-        # Actually, per Q10 the request stays readable post-mortem.  We
-        # therefore *always* leave both files; OS-level cleanup of the
-        # ``pipenv-`` prefix happens via the tracked-tempdir machinery
-        # the parent already uses for sibling artifacts.
-        #
-        # If a future maintainer wants more aggressive cleanup, route it
-        # through ``create_tracked_tempdir`` rather than ad-hoc unlink.
-        pass
+        # The request contains the source URLs with their credentials, so never
+        # leave it behind, not even after a failure.
+        for path in (request_path, response_path):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 def _surface_resolver_log(response, project) -> None:
