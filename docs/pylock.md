@@ -191,6 +191,8 @@ use_pylock = true
 pylock_name = "dev"  # This will generate pylock.dev.toml
 ```
 
+The file is always in the project directory, so the name cannot contain `/` or `\`.
+
 ### Recording attestation identities
 
 Pipenv can record PEP 740 publisher identities from the index under

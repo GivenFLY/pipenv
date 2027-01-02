@@ -194,11 +194,18 @@ class Lockfile:
 
         Defaults to ``<project>/pylock.toml``; can be overridden by
         ``[pipenv] pylock_name = "..."`` to produce
-        ``pylock.<name>.toml``.
+        ``pylock.<name>.toml``. The name cannot lead to another directory.
         """
         # TODO(pylock): move to the future pylock subsystem.
         pylock_name = self._project.settings.get("pylock_name")
         if pylock_name:
+            if "/" in str(pylock_name) or "\\" in str(pylock_name):
+                from pipenv.exceptions import PipenvUsageError
+
+                raise PipenvUsageError(
+                    f"Invalid pylock_name {str(pylock_name)!r}: it is a part of a "
+                    "file name and cannot contain a path separator."
+                )
             return str(
                 Path(self._project.pipfile.project_directory)
                 / f"pylock.{pylock_name}.toml"

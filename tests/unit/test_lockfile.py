@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from pipenv.exceptions import PipenvUsageError
 from pipenv.project import Project
 from pipenv.utils.lockfile import Lockfile
 
@@ -274,6 +275,16 @@ def test_lockfile_pylock_location_prefers_configured_name(project_bare, tmp_path
     configured.touch()
 
     assert project_bare.lockfile.pylock_location == str(configured)
+
+
+@pytest.mark.utils
+@pytest.mark.parametrize("name", ["x/../../outside/name", "x\\..\\..\\name", "a/b"])
+def test_pylock_name_cannot_contain_a_path(project_bare, tmp_path, name):
+    (tmp_path / "Pipfile").write_text(f"[pipenv]\npylock_name = '{name}'\n")
+    with pytest.raises(PipenvUsageError, match="path separator"):
+        _ = project_bare.lockfile.pylock_output_path
+    with pytest.raises(PipenvUsageError, match="path separator"):
+        _ = project_bare.lockfile.pylock_location
 
 
 @pytest.mark.parametrize("lock_format", ["both", "pylock"])
