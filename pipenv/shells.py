@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from shutil import get_terminal_size
 
+from pipenv.utils import err
 from pipenv.utils.shell import temp_environ
 
 _SHELL_NAMES = frozenset(
@@ -17,6 +18,18 @@ _SHELL_NAMES = frozenset(
 
 class ShellDetectionFailure(OSError):
     """No configured or running shell could be identified."""
+
+
+def require_shell_scripts(project):
+    """Exit with an explanation if the virtualenv has no script to source."""
+    if project.venv_locator.lacks_shell_scripts:
+        err.print(
+            "This virtualenv has no shell activation scripts, because its path is "
+            "not ASCII and the filesystem encoding is not UTF-8.\n"
+            "Use [yellow]pipenv run[/yellow] or [yellow]pipenv shell --fancy[/yellow], "
+            "or recreate the virtualenv in a UTF-8 locale."
+        )
+        sys.exit(1)
 
 
 def _build_info(value):

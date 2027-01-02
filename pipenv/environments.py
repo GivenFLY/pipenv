@@ -115,14 +115,26 @@ PIPENV_IS_CI = get_from_env("CI", prefix="", check_for_negation=False) or is_env
 
 NO_COLOR = bool(os.getenv("NO_COLOR") or os.getenv("PIPENV_COLORBLIND"))
 
+
+def _can_encode(text, *streams):
+    """Whether every stream can write *text* in its own encoding."""
+    for stream in streams:
+        try:
+            text.encode(getattr(stream, "encoding", None) or "utf-8")
+        except (LookupError, UnicodeEncodeError):  # noqa: PERF203
+            return False
+    return True
+
+
 PIPENV_HIDE_EMOJIS = (
     os.environ.get("PIPENV_HIDE_EMOJIS") is None
-    and (os.name == "nt" or PIPENV_IS_CI)
+    and (os.name == "nt" or PIPENV_IS_CI or not _can_encode("✔✘", sys.stdout, sys.stderr))
     or is_env_truthy("PIPENV_HIDE_EMOJIS")
 )
 """Disable emojis in output.
 
-Default is to show emojis. This is automatically set on Windows.
+Default is to show emojis. This is automatically set on Windows, in CI, and
+when stdout or stderr cannot encode them.
 """
 
 
@@ -283,7 +295,8 @@ class Setting:
             _spinners.SPINNERS[None] = {"interval": 80, "frames": "   "}
             self.PIPENV_SPINNER = None
         else:
-            pipenv_spinner = "bouncingBar" if os.name == "nt" else "dots"
+            use_ascii = os.name == "nt" or not _can_encode("⠋", sys.stdout)
+            pipenv_spinner = "bouncingBar" if use_ascii else "dots"
             self.PIPENV_SPINNER = get_from_env(
                 "SPINNER", check_for_negation=False, default=pipenv_spinner
             )

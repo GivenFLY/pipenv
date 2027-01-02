@@ -42,7 +42,11 @@ def do_shell(
     if project.s.PIPENV_SHELL_FANCY:
         fancy = True
 
-    from pipenv.shells import choose_shell
+    from pipenv.shells import choose_shell, require_shell_scripts
+
+    # Fancy mode only changes PATH, so it needs no activation script.
+    if not fancy:
+        require_shell_scripts(project)
 
     shell = choose_shell(project)
     # Respect both --quiet flag and PIPENV_QUIET environment variable

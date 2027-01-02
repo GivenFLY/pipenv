@@ -1755,7 +1755,12 @@ def do_init(project, ctx: RoutineContext):
         and "PIPENV_ACTIVE" not in os.environ
         and not project.s.is_quiet()
     ):
-        console.print(
-            "To activate this project's virtualenv, run [yellow]pipenv shell[/yellow].\n"
-            "Alternatively, run a command inside the virtualenv with [yellow]pipenv run[/yellow]."
-        )
+        if project.venv_locator.lacks_shell_scripts:
+            console.print(
+                "Run a command inside the virtualenv with [yellow]pipenv run[/yellow]."
+            )
+        else:
+            console.print(
+                "To activate this project's virtualenv, run [yellow]pipenv shell[/yellow].\n"
+                "Alternatively, run a command inside the virtualenv with [yellow]pipenv run[/yellow]."
+            )

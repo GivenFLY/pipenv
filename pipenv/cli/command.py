@@ -347,7 +347,12 @@ def cmd_shell(args, state):
 
 
 def cmd_activate(args, state):
-    from pipenv.shells import ShellDetectionFailure, _get_activate_script, detect_info
+    from pipenv.shells import (
+        ShellDetectionFailure,
+        _get_activate_script,
+        detect_info,
+        require_shell_scripts,
+    )
     from pipenv.utils.project import ensure_project
 
     ensure_project(
@@ -364,6 +369,7 @@ def cmd_activate(args, state):
             style="red bold",
         )
         sys.exit(1)
+    require_shell_scripts(state.project)
 
     try:
         _, shell_cmd = detect_info(state.project)

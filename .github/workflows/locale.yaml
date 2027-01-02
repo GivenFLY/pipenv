@@ -1,0 +1,150 @@
+name: Locale Encoding
+
+# Runs pipenv where the locale encoding is not UTF-8: ISO-8859-1 on Linux and
+# the runner's code page (typically cp1252) on Windows. Each job first asserts
+# the encoding, so a changed runner image fails instead of testing UTF-8.
+#
+# LC_ALL=C would not do on Linux: PEP 538 coerces it to C.UTF-8. Do not set
+# PYTHONIOENCODING here, because it would hide output that the locale encoding
+# cannot represent. On Linux, CI must be unset for the same reason: it turns off
+# the check marks and the spinner, and ISO-8859-1 can encode any path.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".gitignore"
+      - ".gitmodules"
+      - "*.ini"
+      - "*.md"
+      - "**/*.txt"
+      - "examples/**"
+      - "news/**"
+  pull_request:
+    paths-ignore:
+      - ".editorconfig"
+      - ".gitattributes"
+      - ".gitignore"
+      - ".gitmodules"
+      - "*.ini"
+      - "*.md"
+      - "**/*.txt"
+      - "examples/**"
+      - "news/**"
+
+permissions:
+  contents: read # to fetch code (actions/checkout)
+
+jobs:
+  locale-linux:
+    name: Linux / ISO-8859-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      LC_ALL: en_US.ISO-8859-1
+      PYTHONUTF8: "0"
+      PYTHONCOERCECLOCALE: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the ISO-8859-1 locale
+        run: |
+          set -e
+          sudo localedef -i en_US -f ISO-8859-1 /usr/lib/locale/en_US.ISO-8859-1
+          locale -a | grep -i iso-8859-1
+      - name: Assert the active encoding is NOT UTF-8
+        run: |
+          python - <<'EOF'
+          import locale
+          import sys
+          enc = locale.getpreferredencoding(False)
+          print("preferred encoding:", enc)
+          print("utf8_mode:", sys.flags.utf8_mode)
+          assert "utf" not in enc.lower(), (
+              f"expected a non-UTF-8 locale, got {enc!r} — "
+              "is LC_ALL=en_US.ISO-8859-1 really in effect?"
+          )
+          assert sys.flags.utf8_mode == 0, "UTF-8 mode must be disabled (PYTHONUTF8=0)"
+          EOF
+      - name: Install pipenv from this checkout
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[tests]" pytest-cov
+      - name: Run the encoding unit tests
+        run: python -m pytest tests/unit/test_encoding_audit.py -v
+      - name: Create project directory with spaces and CJK characters
+        run: |
+          PROJ="$RUNNER_TEMP/pipenv 项目 测试"
+          mkdir -p "$PROJ"
+          echo "PROJ_DIR=$PROJ" >> "$GITHUB_ENV"
+      - name: Exercise install / lock / sync / run / remove under the legacy locale
+        run: |
+          set -e
+          unset CI
+          cd "$PROJ_DIR"
+          printf '[packages]\nsix = "*"\n' > Pipfile
+          pipenv install
+          pipenv lock
+          pipenv sync
+          pipenv run python -c "import six; print('six', six.__version__)"
+          pipenv uninstall six
+          pipenv remove
+
+  locale-windows:
+    name: Windows / cp1252 (system code page)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "0"
+      PIPENV_NOSPIN: "1"
+      CI: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Assert the active encoding is NOT UTF-8
+        run: |
+          python - <<'EOF'
+          import locale
+          import sys
+          enc = locale.getpreferredencoding(False)
+          print("preferred encoding:", enc)
+          print("utf8_mode:", sys.flags.utf8_mode)
+          assert "utf" not in enc.lower(), (
+              f"expected a non-UTF-8 system code page, got {enc!r} — "
+              "the runner image may now default to UTF-8; fail loudly rather than go green"
+          )
+          assert sys.flags.utf8_mode == 0, "UTF-8 mode must be disabled (PYTHONUTF8=0)"
+          EOF
+      - name: Install pipenv from this checkout
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[tests]" pytest-cov
+      - name: Run the encoding unit tests
+        run: python -m pytest tests/unit/test_encoding_audit.py -v
+      - name: Create project directory with spaces and CJK characters
+        run: |
+          PROJ="$RUNNER_TEMP/pipenv 项目 测试"
+          mkdir -p "$PROJ"
+          echo "PROJ_DIR=$PROJ" >> "$GITHUB_ENV"
+      - name: Exercise install / lock / sync / run / remove under the legacy code page
+        run: |
+          set -e
+          cd "$PROJ_DIR"
+          printf '[packages]\nsix = "*"\n' > Pipfile
+          pipenv install
+          pipenv lock
+          pipenv sync
+          pipenv run python -c "import six; print('six', six.__version__)"
+          pipenv uninstall six
+          pipenv remove
