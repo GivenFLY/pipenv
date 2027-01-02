@@ -11,6 +11,7 @@ from pipenv.patched.pip._internal.models.link import Link
 from pipenv.resolver.schema import LockedRequirement
 from pipenv.routines.update import _is_required_by_another_package
 from pipenv.utils import skipped
+from pipenv.utils.locking import transitive_pin_fingerprint
 
 ENVIRONMENT = skipped._target_environment("3.13.1")
 ELSEWHERE = "sys_platform == 'elsewhere'"
@@ -194,32 +195,37 @@ def test_other_entries_are_not_pinned(fields):
 
 
 @pytest.mark.parametrize(
-    ("entry", "pin", "pylock", "expected"),
+    ("entry", "pin", "recorded", "same_manifest", "expected"),
     [
-        ({"markers": ELSEWHERE}, {"version": "==1.0"}, False, True),
-        ({"markers": ELSEWHERE}, {}, False, False),
+        ({"markers": ELSEWHERE}, {"version": "==1.0"}, True, True, True),
+        ({"markers": ELSEWHERE}, {"version": "==1.0"}, False, True, False),
+        ({"markers": ELSEWHERE}, {"version": "==1.0"}, True, False, False),
         (
             {"markers": ELSEWHERE},
             {"version": "==1.0", "markers": ELSEWHERE},
-            False,
+            True,
+            True,
             False,
         ),
-        ({"markers": "python_version >= '3'"}, {"version": "==1.0"}, False, False),
-        ("*", {"version": "==1.0"}, False, False),
-        # A direct requirement that was locked before it got the marker.
-        ({"markers": ELSEWHERE}, {"version": "==1.0", "index": "pypi"}, False, False),
-        ({"markers": ELSEWHERE}, {"version": "==1.0", "index": "pypi"}, True, True),
+        ({"markers": "python_version >= '3'"}, {"version": "==1.0"}, True, True, False),
+        ("*", {"version": "==1.0"}, True, True, False),
         (
             {"markers": ELSEWHERE, "index": "pypi"},
             {"version": "==1.0", "index": "pypi"},
-            False,
+            True,
+            True,
             True,
         ),
     ],
 )
-def test_is_required_by_another_package(entry, pin, pylock, expected):
-    lockfile = SimpleNamespace(
-        _pylock_marker_environment=lambda: ENVIRONMENT, pylock_is_primary=pylock
-    )
+def test_is_required_by_another_package(entry, pin, recorded, same_manifest, expected):
+    lockfile = SimpleNamespace(_pylock_marker_environment=lambda: ENVIRONMENT)
     project = SimpleNamespace(lockfile=lockfile)
-    assert _is_required_by_another_package(project, entry, pin) is expected
+    entries = {"pkg": entry, "parent": "*"}
+    if recorded:
+        recorded_entries = entries if same_manifest else {"pkg": entry}
+        pin = {
+            **pin,
+            "transitive": transitive_pin_fingerprint(recorded_entries, ENVIRONMENT),
+        }
+    assert _is_required_by_another_package(project, entries, entry, pin) is expected

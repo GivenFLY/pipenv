@@ -78,8 +78,10 @@ def _python_clauses_hold(nodes: Any, environment: Mapping[str, Any]) -> bool:
     return _clauses_hold(nodes, _PYTHON_VARIABLES, environment)
 
 
-def _wheel_platforms(tag: str) -> list[dict[str, str]] | None:
-    """The marker values where a wheel platform tag installs, or None if unknown."""
+def _wheel_platforms(tag: str) -> list[dict[str, str]]:
+    """The marker values a wheel platform tag establishes."""
+    if tag == "any":
+        return [{}]
     if tag == "win32" or tag.startswith("win_"):
         system = {"sys_platform": "win32", "platform_system": "Windows", "os_name": "nt"}
         machines = {"win32": ["x86"], "win_amd64": ["AMD64"], "win_arm64": ["ARM64"]}
@@ -101,11 +103,32 @@ def _wheel_platforms(tag: str) -> list[dict[str, str]] | None:
             "os_name": "posix",
         }
         found = [match[1]]
+    elif match := re.fullmatch(r"freebsd_(\d+)_\d+_\w+_(\w+)", tag):
+        system = {
+            "sys_platform": f"freebsd{match[1]}",
+            "platform_system": "FreeBSD",
+            "os_name": "posix",
+        }
+        found = [match[2]]
+    elif tag.startswith("ios_"):
+        return [{"sys_platform": "ios", "platform_system": "iOS", "os_name": "posix"}]
+    elif tag.startswith("android_"):
+        return [
+            {"sys_platform": "android", "platform_system": "Android", "os_name": "posix"}
+        ]
+    elif tag.startswith(("pyemscripten_", "emscripten_")):
+        return [
+            {
+                "sys_platform": "emscripten",
+                "platform_system": "Emscripten",
+                "os_name": "posix",
+            }
+        ]
+    elif tag.startswith("wasi_"):
+        return [{"sys_platform": "wasi", "platform_system": "WASI", "os_name": "posix"}]
     else:
-        return None
-    return (
-        [{**system, "platform_machine": machine} for machine in found] if found else None
-    )
+        return []
+    return [{**system, "platform_machine": machine} for machine in found or ()]
 
 
 @lru_cache(maxsize=64)
@@ -157,7 +180,7 @@ def _supports_wheel(link: Any, markers: str, python: str) -> bool:
                 if tag.interpreter.startswith("pp")
                 else {}
             )
-        for platform in _wheel_platforms(tag.platform) or [{}]:
+        for platform in _wheel_platforms(tag.platform):
             target = {**environment, **platform, **implementation}
             variables = _PYTHON_VARIABLES | platform.keys() | implementation.keys()
             if _clauses_hold(nodes, variables, target):

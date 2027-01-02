@@ -797,12 +797,14 @@ def do_lock(project, ctx: RoutineContext):
 
 def overwrite_with_default(default, dev, *, dev_statuses=None, project=None):
     shared = set(dev) & set(default)
-    if project is not None and any(default[pkg].get("markers") for pkg in shared):
+    if project is not None and any(
+        default[pkg].get("markers") or dev[pkg].get("markers") for pkg in shared
+    ):
         from pipenv.routines.update import _get_active_pins
 
-        # The other category already selected its own pin for this marker.
-        (active_default,) = _get_active_pins(project, default)
-        shared &= active_default.keys()
+        # Each category already selected its own pin for inactive entries.
+        active_default, active_dev = _get_active_pins(project, default, dev)
+        shared &= active_default.keys() & active_dev.keys()
     for pkg in shared:
         if not disjoint_platforms(default[pkg], dev[pkg]):
             dev[pkg] = default[pkg]

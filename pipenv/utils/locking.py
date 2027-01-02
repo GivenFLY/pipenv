@@ -1,5 +1,7 @@
 import copy
+import hashlib
 import itertools
+import json
 import os
 import stat
 from collections.abc import Iterator, Sequence
@@ -11,13 +13,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
+from pipenv.exceptions import ResolutionFailure
 from pipenv.patched.pip._internal.req.req_install import InstallRequirement
-from pipenv.patched.pip._vendor.packaging.markers import Marker
+from pipenv.patched.pip._vendor.packaging.markers import Marker, default_environment
 from pipenv.patched.pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
 from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
 from pipenv.patched.pip._vendor.packaging.version import InvalidVersion
 from pipenv.resolver.schema import LockedRequirement
-from pipenv.utils import pipfile_models
+from pipenv.utils import err, pipfile_models
 from pipenv.utils.dependencies import (
     clean_resolved_dep,
     expansive_install_req_from_line,
@@ -48,27 +51,32 @@ def merge_markers(entry, markers):
             entry["markers"] = f"({entry['markers']}) and ({marker})"
 
 
-def _can_share_index_pin(dep, name, pipfile_entry):
+def transitive_pin_fingerprint(entries, environment):
+    """Identify the manifest and target in which a transitive pin was resolved."""
+    target = {**default_environment(), **(environment or {})}
+    content = json.dumps([dict(entries), target], sort_keys=True, default=str)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _manifest_accepts_index_pin(dep, name, pipfile_entry):
     if any(
         is_vcs(entry) or {"path", "uri", "file"} & entry.keys()
         for entry in (dep, pipfile_entry)
     ):
-        return False
-    if pipfile_entry.get("index") and pipfile_entry["index"] != dep.get("index"):
-        return False
+        return None
     version = dep.get("version")
     if not version:
-        return False
+        return None
     name = canonicalize_name(name)
     constraint = next(iter(get_constraints_from_deps({name: pipfile_entry})), None)
     if constraint is None:
-        return False
+        return None
     try:
         return SpecifierSet(constraint.removeprefix(name)).contains(
             version.removeprefix("=="), prereleases=True
         )
     except (InvalidSpecifier, InvalidVersion):
-        return False
+        return None
 
 
 def get_locked_dep(
@@ -76,12 +84,14 @@ def get_locked_dep(
 ):
     # initialize default values
     is_top_level = False
+    transitive_fingerprint = None
 
     # if the dependency has a name, find corresponding entry in pipfile
     if isinstance(dep, dict) and dep.get("name"):
         dep_name = pep423_name(dep["name"])
+        canonical = canonicalize_name(dep_name)
         for pipfile_key, pipfile_entry in pipfile_section.items():
-            if pep423_name(pipfile_key) == dep_name or pipfile_key == dep_name:
+            if canonicalize_name(pipfile_key) == canonical:
                 is_top_level = True
                 if isinstance(pipfile_entry, dict):
                     manifest_marker = (
@@ -96,13 +106,28 @@ def get_locked_dep(
                             not resolved_marker
                             or Marker(resolved_marker).evaluate(environment)
                         ):
-                            # The same pin can serve the direct and transitive
-                            # requirements wherever either marker applies.
-                            if resolved_marker and _can_share_index_pin(
+                            accepts_pin = _manifest_accepts_index_pin(
                                 dep, pipfile_key, pipfile_entry
-                            ):
-                                dep["markers"] = (
-                                    f"({resolved_marker}) or ({manifest_marker})"
+                            )
+                            if accepts_pin is False:
+                                message = (
+                                    f"{dep_name!r} resolved to {dep['version']} through an "
+                                    f"active dependency, but the Pipfile requires "
+                                    f"{pipfile_entry['version']!r} for {manifest_marker}. "
+                                    "A lockfile category can record only one pin per package."
+                                )
+                                err.print(message, style="red", markup=False, emoji=False)
+                                raise ResolutionFailure(message)
+                            if accepts_pin:
+                                index = pipfile_entry.get("index")
+                                if resolved_marker and (
+                                    not index or index == dep.get("index")
+                                ):
+                                    dep["markers"] = (
+                                        f"({resolved_marker}) or ({manifest_marker})"
+                                    )
+                                transitive_fingerprint = transitive_pin_fingerprint(
+                                    pipfile_section, environment
                                 )
                             is_top_level = False
                             break
@@ -121,6 +146,8 @@ def get_locked_dep(
 
     # get the lockfile version and compare with pipfile version
     lockfile_name, lockfile_dict = lockfile_entry.copy().popitem()
+    if transitive_fingerprint is not None:
+        lockfile_dict["transitive"] = transitive_fingerprint
     lockfile_entry[lockfile_name] = lockfile_dict
 
     return lockfile_entry
@@ -192,8 +219,9 @@ def prepare_lockfile(
             if not isinstance(current_entry, dict):
                 lockfile_section[dep_name] = lockfile_entry[dep_name]
             else:
-                # If the current entry is a dict, merge the new details
-                lockfile_section[dep_name].update(lockfile_entry[dep_name])
+                # Transitive evidence must come from this resolution.
+                current_entry.pop("transitive", None)
+                current_entry.update(lockfile_entry[dep_name])
                 lockfile_section[dep_name] = translate_markers(lockfile_section[dep_name])
     return lockfile_section
 

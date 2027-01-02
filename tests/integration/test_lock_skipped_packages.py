@@ -29,25 +29,35 @@ def _add_packages(index, packages):
 
 
 @pytest.fixture(params=["pip", "pure-python", "uv"])
-def lock(request, pipenv_instance_pypi, local_package_server, tmp_path, monkeypatch):
+def resolver_backend(request):
     if request.param == "uv" and shutil.which("uv") is None:
         pytest.skip("uv is not installed")
+    return request.param
+
+
+@pytest.fixture
+def lock(
+    resolver_backend, pipenv_instance_pypi, local_package_server, tmp_path, monkeypatch
+):
     monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "cache"))
     index, url = local_package_server
 
-    def run(packages, sections, settings="", *, released=(), command=None):
+    def run(packages, sections, settings="", *, released=(), command=None, verify=False):
         _add_packages(index, packages)
         with pipenv_instance_pypi(index_url=url) as p:
             source = p.pipfile_path.read_text().partition("[packages]")[0]
             p.pipfile_path.write_text(f"{source}\n{sections}\n[pipenv]\n{settings}\n")
-            result = p.pipenv(f"lock --resolver {request.param}")
+            result = p.pipenv(f"lock --resolver {resolver_backend}")
             assert result.returncode == 0, result.stderr
             if command:
                 _add_packages(index, released)
                 # Do not read the index pages from before the release.
                 monkeypatch.setenv("PIPENV_CACHE_DIR", str(tmp_path / "new-cache"))
                 monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "new-uv-cache"))
-                result = p.pipenv(f"{command} --resolver {request.param}")
+                result = p.pipenv(f"{command} --resolver {resolver_backend}")
+                assert result.returncode == 0, result.stderr
+            if verify:
+                result = p.pipenv("verify")
                 assert result.returncode == 0, result.stderr
             pylock = p.pipfile_path.parent / "pylock.toml"
             return p.lockfile, PylockFile.from_path(pylock) if pylock.exists() else None
@@ -110,6 +120,8 @@ skipped = {{version = "*", markers = "{marker}"}}
 [dev-packages]
 parent = "*"
 """,
+        command="lock --categories packages",
+        verify=True,
     )
     assert lockfile["default"]["skipped"]["version"] == "==2.0"
     assert lockfile["develop"]["skipped"]["version"] == "==1.0"
@@ -215,6 +227,26 @@ skipped = {version = "*", markers = "platform_system == 'Darwin'"}
     assert pin["hashes"]
 
 
+def test_active_default_pin_does_not_overwrite_an_inactive_category_pin(lock):
+    other_system = "Windows" if OTHER == "win32" else "Darwin"
+    lockfile, _ = lock(
+        [_package("skipped", "1.0"), _package("skipped", "2.0")],
+        f"""
+[packages]
+skipped = {{version = "==1.0", markers = "sys_platform == '{sys.platform}'"}}
+
+[dev-packages]
+skipped = {{version = "==2.0", markers = "platform_system == '{other_system}'"}}
+""",
+        verify=True,
+    )
+    assert lockfile["develop"]["skipped"]["version"] == "==2.0"
+    assert (
+        lockfile["develop"]["skipped"]["markers"]
+        == f"platform_system == '{other_system}'"
+    )
+
+
 def test_pin_accepts_a_wheel_for_a_later_patch_release(lock, local_package_server):
     root, _ = local_package_server
     target = "win_amd64" if OTHER == "win32" else "macosx_11_0_arm64"
@@ -236,6 +268,101 @@ skipped = {{version = "*", markers = "sys_platform == '{OTHER}' and python_versi
     assert pin["version"] == "==1.0"
     assert pin["hashes"]
     assert [(p["name"], p["version"]) for p in pylock.packages] == [("skipped", "1.0")]
+
+
+def test_mixed_case_skipped_name_has_one_pin(lock):
+    lockfile, pylock = lock(
+        [
+            _package("pyyaml", "1.0"),
+            _package("pyyaml", "2.0"),
+            _package("parent", "1.0", requires=["pyyaml<2"]),
+        ],
+        f"""
+[packages]
+parent = "*"
+PyYAML = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
+""",
+        "use_pylock = true",
+    )
+    assert [
+        pin["version"]
+        for name, pin in lockfile["default"].items()
+        if name.lower() == "pyyaml"
+    ] == ["==1.0"]
+    assert [p["version"] for p in pylock.packages if p["name"] == "pyyaml"] == ["1.0"]
+
+
+def test_conflicting_skipped_pin_fails_lock(
+    resolver_backend,
+    pipenv_instance_pypi,
+    local_package_server,
+):
+    root, url = local_package_server
+    _add_packages(
+        root,
+        [
+            _package("skipped", "1.0"),
+            _package("skipped", "2.0"),
+            _package("parent", "1.0", requires=["skipped<2"]),
+        ],
+    )
+    with pipenv_instance_pypi(index_url=url) as p:
+        source = p.pipfile_path.read_text().partition("[packages]")[0]
+        p.pipfile_path.write_text(f"""{source}
+[packages]
+parent = "*"
+skipped = {{version = "==2.0", markers = "sys_platform == '{OTHER}'"}}
+""")
+        result = p.pipenv(f"lock --resolver {resolver_backend}")
+        assert result.returncode != 0
+        diagnostic = " ".join(result.stderr.split())
+        assert "resolved to ==1.0" in diagnostic
+        assert "requires '==2.0'" in diagnostic
+        assert not p.pipfile_path.with_name("Pipfile.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "wheel",
+    [
+        "ios_13_0_arm64_iphoneos",
+        "android_26_arm64_v8a",
+        "pyemscripten_2025_0_wasm32",
+        "wasi_wasm32",
+    ],
+)
+def test_mobile_or_wasm_wheel_does_not_match_a_desktop_marker(lock, wheel):
+    target = "win_amd64" if OTHER == "win32" else "macosx_11_0_arm64"
+    lockfile, _ = lock(
+        [
+            _package("skipped", "1.0", tag=f"py3-none-{target}"),
+            _package("skipped", "2.0", tag=f"py3-none-{wheel}"),
+        ],
+        f"""
+[packages]
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
+""",
+    )
+    assert lockfile["default"]["skipped"]["version"] == "==1.0"
+
+
+def test_pin_can_skip_excluded_patch_releases(lock, local_package_server):
+    root, _ = local_package_server
+    _add_packages(root, [_package("skipped", "1.0"), _package("skipped", "2.0")])
+    page = root / "skipped" / "index.html"
+    page.write_text(
+        page.read_text().replace(
+            '<a href="skipped-2.0-',
+            '<a data-requires-python="&gt;=3.9,!=3.9.0,!=3.9.1" href="skipped-2.0-',
+        )
+    )
+    lockfile, _ = lock(
+        [],
+        f"""
+[packages]
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}' and python_version == '3.9'"}}
+""",
+    )
+    assert lockfile["default"]["skipped"]["version"] == "==2.0"
 
 
 def test_missing_package_does_not_fail_the_lock(lock):
@@ -346,21 +473,19 @@ skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
 
 
 @pytest.mark.parametrize(
-    ("version", "index", "settings"),
+    ("index", "settings"),
     [
-        ("*", "", ""),
-        ("==2.0", "", ""),
-        ("*", ', index = "{name}"', ""),
-        ("*", "", 'lock_format = "pylock"'),
+        ("", ""),
+        (', index = "{name}"', ""),
+        ("", 'lock_format = "pylock"'),
     ],
-    ids=["any-version", "other-version", "explicit-index", "pylock"],
+    ids=["implicit-index", "explicit-index", "pylock"],
 )
 def test_partial_lock_follows_a_pin_that_another_package_needs(
     pipenv_instance_pypi,
     local_package_server,
     tmp_path,
     monkeypatch,
-    version,
     index,
     settings,
 ):
@@ -382,7 +507,7 @@ def test_partial_lock_follows_a_pin_that_another_package_needs(
 {settings}
 [packages]
 parent = "*"
-skipped = {{version = "{version}", markers = "sys_platform == '{OTHER}'"{index.format(name=name)}}}
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"{index.format(name=name)}}}
 """
         p.pipfile_path.write_text(pipfile)
         result = p.pipenv("lock")
@@ -403,9 +528,85 @@ skipped = {{version = "{version}", markers = "sys_platform == '{OTHER}'"{index.f
                 for section in ("default", "develop")
                 for name, pin in p.lockfile[section].items()
             }
+        # Removing the parent invalidates the recorded transitive requirement.
+        p.pipfile_path.write_text(
+            p.pipfile_path.read_text().replace('parent = "*"\n', "")
+        )
+        result = p.pipenv("lock --categories dev-packages")
+        assert result.returncode == 0, result.stderr
+        assert p.pipenv("verify").returncode != 0
     # consumer 2.0 does not work with the locked version of skipped.
     assert {name: version.removeprefix("==") for name, version in versions.items()} == {
         "parent": "1.0",
         "skipped": "1.0",
         "consumer": "1.0",
     }
+
+
+@pytest.mark.parametrize("form", ["implicit-index", "explicit-index", "pylock"])
+def test_partial_lock_detects_new_inactive_marker(
+    resolver_backend,
+    pipenv_instance_pypi,
+    local_package_server,
+    form,
+):
+    root, url = local_package_server
+    _add_packages(root, [_package("skipped", "1.0"), _package("consumer", "1.0")])
+    with pipenv_instance_pypi(index_url=url) as p:
+        source = p.pipfile_path.read_text().partition("[packages]")[0]
+        name = tomllib.loads(source)["source"][0]["name"]
+        index = f', index = "{name}"' if form == "explicit-index" else ""
+        settings = 'lock_format = "pylock"' if form == "pylock" else ""
+        manifest = f"""{source}
+[pipenv]
+{settings}
+[packages]
+skipped = {{version = "*"{index}}}
+[dev-packages]
+consumer = "*"
+"""
+        p.pipfile_path.write_text(manifest)
+        result = p.pipenv(f"lock --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        marker = f"""sys_platform = "== '{OTHER}'" """
+        changed = manifest.replace(f'"*"{index}}}', f'"*"{index}, {marker}}}')
+        p.pipfile_path.write_text(changed)
+        result = p.pipenv(f"lock --categories dev-packages --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        assert p.pipenv("verify").returncode != 0
+
+
+@pytest.mark.parametrize("settings", ["", 'lock_format = "pylock"'])
+def test_upgrade_refreshes_evidence_for_an_unchanged_transitive_pin(
+    resolver_backend,
+    pipenv_instance_pypi,
+    local_package_server,
+    settings,
+):
+    root, url = local_package_server
+    _add_packages(
+        root,
+        [
+            _package("skipped", "1.0"),
+            _package("parent", "1.0", requires=["skipped<2"]),
+            _package("other", "1.0"),
+        ],
+    )
+    with pipenv_instance_pypi(index_url=url) as p:
+        source = p.pipfile_path.read_text().partition("[packages]")[0]
+        manifest = f"""{source}
+[pipenv]
+{settings}
+[packages]
+other = "*"
+parent = "*"
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
+"""
+        p.pipfile_path.write_text(manifest)
+        result = p.pipenv(f"lock --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        p.pipfile_path.write_text(manifest.replace('other = "*"', 'other = ">=1.0"'))
+        result = p.pipenv(f"upgrade other --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        result = p.pipenv("verify")
+        assert result.returncode == 0, result.stderr

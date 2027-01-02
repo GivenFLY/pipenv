@@ -46,6 +46,7 @@ from pipenv.utils.dependencies import (
     translate_markers,
 )
 from pipenv.utils.dependency_tree import graph_command
+from pipenv.utils.locking import transitive_pin_fingerprint
 from pipenv.utils.manifest_edits import EditRefusedError, upgrade_requirement
 from pipenv.utils.processes import run_command, subprocess_run
 from pipenv.utils.project import ensure_project
@@ -502,21 +503,15 @@ def get_outdated_default_pins(project, lockfile):
     return sorted(names)
 
 
-def _is_required_by_another_package(project, entry, pin):
-    """Whether a pin is needed here although a marker excludes its Pipfile entry.
-
-    An active pin can also be from before the marker excluded the entry. Only a
-    direct requirement gets the default index in Pipfile.lock. With an explicit
-    index, or in pylock.toml, both have one: then assume that another package needs
-    it, because the pin must still constrain the other categories.
-    """
-    if not pin or not _is_excluded_by_marker(project, entry):
+def _is_required_by_another_package(project, entries, entry, pin):
+    """Whether this pin was reached through an active dependency in this category."""
+    fingerprint = pin.get("transitive")
+    if not isinstance(fingerprint, str) or not _is_excluded_by_marker(project, entry):
         return False
-    if _is_excluded_by_marker(project, pin):
-        return False
-    return bool(
-        not pin.get("index") or entry.get("index") or project.lockfile.pylock_is_primary
-    )
+    environment = project.lockfile._pylock_marker_environment()
+    return fingerprint == transitive_pin_fingerprint(
+        entries, environment
+    ) and not _is_excluded_by_marker(project, pin)
 
 
 def get_retained_default_pins(project, lockfile):
@@ -535,7 +530,7 @@ def get_retained_default_pins(project, lockfile):
         if entry is not None:
             entry_excluded = _is_excluded_by_marker(project, entry)
             pin_excluded = _is_excluded_by_marker(project, pin)
-            required = _is_required_by_another_package(project, entry, pin)
+            required = _is_required_by_another_package(project, packages, entry, pin)
             if entry_excluded != pin_excluded and not required:
                 continue
             if pin_excluded and not pin.get("hashes"):
@@ -615,15 +610,21 @@ def _get_unlocked_entries(project, entries, locked, *, default, resolved=None):
         key = canonicalize_name(name)
         is_table = isinstance(entry, Mapping)
         if isinstance(locked.get(key), Mapping):
+            pin = locked[key]
+            entry_excluded = _is_excluded_by_marker(project, entry)
+            if entry_excluded and not _is_excluded_by_marker(project, pin):
+                if not _is_required_by_another_package(project, entries, entry, pin):
+                    names.add(name)
+                continue
             specifier = entry.get("version") if is_table else entry
-            locked_version = locked[key].get("version")
+            locked_version = pin.get("version")
             resolved_pin = resolved.get(key) or {}
-            is_default_pin = locked[key] == default.get(key)
+            is_default_pin = pin == default.get(key)
             if (
                 isinstance(specifier, str)
                 and isinstance(locked_version, str)
                 and _contradicts_specifier(specifier, locked_version)
-                and not (is_default_pin and _is_excluded_by_marker(project, entry))
+                and not (is_default_pin and entry_excluded)
             ):
                 names.add(name)
             elif (
@@ -726,28 +727,24 @@ def get_stale_names(project, lockfile, locked_sections, *, manifest_changed):
             for name, pin in locked.items()
             if isinstance(pin, Mapping)
         }
-        if "default" in locked_sections:
+        if "default" in locked_sections and pins.keys() & default.keys():
+            active_default, active_pins = _get_active_pins(project, default, pins)
             names.update(
                 name
-                for name in pins.keys() & default.keys()
+                for name in active_pins.keys() & active_default.keys()
                 if pins[name].get("version") != default[name].get("version")
                 and not disjoint_platforms(default[name], pins[name])
             )
         if not manifest_changed:
             continue
-        entries = {
-            name: entry
-            for name, entry in project.pipfile.parsed.get(category, {}).items()
-            # The lock does not have the marker and version of such an entry.
-            if not _is_required_by_another_package(
-                project, entry, pins.get(canonicalize_name(name), {})
-            )
-        }
+        entries = project.pipfile.parsed.get(category, {})
         replaced = default if section != "default" else {}
         names |= _get_unlocked_entries(project, entries, locked, default=replaced)
         for name, entry in entries.items():
             pin = pins.get(canonicalize_name(name))
-            if pin is None:
+            if pin is None or _is_required_by_another_package(
+                project, entries, entry, pin
+            ):
                 continue
             if isinstance(entry, Mapping):
                 requested_extras = set(entry.get("extras", ()))
@@ -1511,8 +1508,19 @@ def _resolve_and_update_lockfile(
 
     for name, entry in full_lock_resolution.items():
         key = canonicalize_name(name)
-        if key in requested and entry:
-            lockfile.setdefault(category, {})[locked.get(key, name)] = entry
+        if not entry:
+            continue
+        retained = old.get(key, {})
+        if key not in requested:
+            if not entry.get("transitive") or (
+                entry.get("version") != retained.get("version")
+                or set(entry.get("hashes", ())) != set(retained.get("hashes", ()))
+            ):
+                continue
+            index = project.sources.get_default_index()["name"]
+            if (entry.get("index") or index) != (retained.get("index") or index):
+                continue
+        lockfile.setdefault(category, {})[locked.get(key, name)] = entry
 
     return full_lock_resolution
 
