@@ -20,12 +20,23 @@ _OPERATIONS = {
 
 
 def _remove_tree(path):
-    # virtualenv keeps its seed images in read-only directories. Never change
-    # permissions on individual files (which may be hard links) or follow links.
-    for directory, _, _ in os.walk(path, followlinks=False):
+    # virtualenv keeps its seed images read-only. Never follow links, or change
+    # the permissions of a file with other hard links.
+    for directory, _, files in os.walk(path, followlinks=False):
         mode = os.stat(directory, follow_symlinks=False).st_mode
         if stat.S_ISDIR(mode) and not mode & stat.S_IWUSR:
             os.chmod(directory, mode | stat.S_IWUSR)
+        if os.name != "nt":
+            continue  # Only Windows refuses to delete a read-only file.
+        for name in files:
+            file = os.path.join(directory, name)
+            info = os.lstat(file)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and not info.st_mode & stat.S_IWUSR
+                and info.st_nlink == 1
+            ):
+                os.chmod(file, info.st_mode | stat.S_IWUSR)
     shutil.rmtree(path)
 
 
