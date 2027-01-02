@@ -5,7 +5,6 @@ import configparser
 import os
 import re
 import tarfile
-import tempfile
 import tomllib
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -1389,14 +1388,6 @@ def get_vcs_backend(vcs_type):
     return backend
 
 
-def generate_temp_dir_path():
-    # Create a temporary directory using mkdtemp
-    temp_dir = tempfile.mkdtemp()
-    # Remove the created directory
-    os.rmdir(temp_dir)
-    return temp_dir
-
-
 def get_pip_command() -> InstallCommand:
     """Get pip's InstallCommand for configuration management and defaults."""
     # Use pip's parser for pip.conf management and defaults.
@@ -1415,11 +1406,18 @@ def determine_vcs_revision_hash(
 ):
     from pipenv.patched.pip._internal.utils.misc import hide_url
 
-    try:  # Windows python 3.7 will sometimes raise PermissionError cleaning up
-        checkout_directory = generate_temp_dir_path()
-        repo_backend = get_vcs_backend(vcs_type)
-        repo_backend.obtain(checkout_directory, hide_url(package.link.url), verbosity=1)
-        return repo_backend.get_revision(checkout_directory)
+    try:
+        # A file that is still in use on Windows must not discard the revision.
+        with TemporaryDirectory(
+            prefix="pipenv-vcs-", ignore_cleanup_errors=True
+        ) as temp_dir:
+            # obtain() asks what to do when its destination already exists.
+            checkout_directory = os.path.join(temp_dir, "checkout")
+            repo_backend = get_vcs_backend(vcs_type)
+            repo_backend.obtain(
+                checkout_directory, hide_url(package.link.url), verbosity=1
+            )
+            return repo_backend.get_revision(checkout_directory)
     except Exception as e:
         err.print(
             f"Error {e} obtaining {vcs_type} revision hash for {package}; falling back to {revision}.",
