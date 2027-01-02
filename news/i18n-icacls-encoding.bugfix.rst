@@ -1,3 +1,1 @@
-Fix the encoding passed to ``icacls.exe`` when granting write access on Windows.
-``locale.getpreferredencoding()`` returns UTF-8 under UTF-8 mode (PEP 686), which misdecodes the OEM/ANSI code page output of ``icacls``.
-The OS locale encoding (``locale.getencoding()``) is now used instead.
+Read the output of ``icacls`` on Windows in the system code page also when Python runs in UTF-8 mode, the default from Python 3.15 on, and ignore characters that cannot be decoded.

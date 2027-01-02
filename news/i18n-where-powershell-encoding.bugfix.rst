@@ -1,3 +1,1 @@
-Fix PowerShell discovery via ``where powershell`` on Windows systems whose system code page is not UTF-8.
-The output was decoded as UTF-8, so a non-ASCII path raised ``UnicodeDecodeError``.
-The output is now decoded with the OS locale encoding, replacing undecodable bytes.
+Search ``PATH`` for PowerShell on Windows without running ``where``, whose output could raise ``UnicodeDecodeError`` for a non-ASCII path.

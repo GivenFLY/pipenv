@@ -98,7 +98,7 @@ class VenvLocator:
 
     @property
     def exists(self) -> bool:
-        """``True`` if the venv has an ``activate`` script.
+        """``True`` if the venv has an activation script.
 
         Was ``Project.virtualenv_exists`` prior to T_D.4.
         """
@@ -115,7 +115,10 @@ class VenvLocator:
                 activate_path = scripts_dir / "activate.bat"
             else:
                 activate_path = scripts_dir / "activate"
-            return activate_path.is_file()
+            # virtualenv omits the shell scripts when the filesystem encoding
+            # is not UTF-8 and the path is not ASCII; it always writes
+            # activate_this.py.
+            return activate_path.is_file() or (scripts_dir / "activate_this.py").is_file()
 
         return False
 

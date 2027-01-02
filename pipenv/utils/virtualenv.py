@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -794,18 +795,17 @@ def find_python_from_py_launcher(version):
 
     try:
         # Run py --list-paths to get all installed Python versions
-        # The py launcher emits the OEM code page on localized Windows,
-        # so decode with the OS locale encoding and replace undecodable
-        # bytes rather than crashing (the caller swallows exceptions).
-        c = subprocess_run(
-            ["py", "--list-paths"],
-            capture_output=True,
-            text=True,
-            encoding=locale.getencoding(),
-            errors="replace",
-        )
+        c = subprocess.run(["py", "--list-paths"], capture_output=True, check=False)
         if c.returncode != 0:
             return None
+
+        # The launcher bundled with Python writes UTF-8 (_O_U8TEXT in CPython's
+        # PC/launcher2.c). The Python install manager's ``py`` writes piped
+        # output in the ANSI code page.
+        try:
+            output = c.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            output = c.stdout.decode(locale.getencoding(), errors="replace")
 
         # Parse the output to find the requested version.
         # The format from `py --list-paths` is one of:
@@ -813,7 +813,7 @@ def find_python_from_py_launcher(version):
         #   -V:3.11          C:\...\python.exe   (non-default, no *)
         # split(None, 2) gives 3 parts for default entries and only 2 parts
         # for non-default entries, so we must NOT require exactly 3 parts.
-        for line in c.stdout.splitlines():
+        for line in output.splitlines():
             line = line.strip()
             if not line:
                 continue

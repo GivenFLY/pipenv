@@ -1,3 +1,2 @@
-Fix detection of Python installations via the ``py`` launcher on Windows systems whose system code page is not UTF-8.
-The launcher's output was decoded as UTF-8, so a non-ASCII path raised ``UnicodeDecodeError`` and the launcher was silently ignored.
-The output is now decoded with the OS locale encoding, replacing undecodable bytes.
+Find Python on Windows when the Python install manager's ``py`` command lists a path with non-ASCII characters.
+It writes such a path in the system code page, but Pipenv read only UTF-8 and ignored the whole list.

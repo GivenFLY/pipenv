@@ -1,127 +1,150 @@
-# NOTE (T3.1 audit): these tests are intentionally FAILING and document
-# confirmed bugs found by the subprocess decode audit. They are not meant to
-# pass until T3.2 applies the fixes. Do not "fix" them by weakening the
-# assertions; T3.2 must fix the underlying source.
-# Run with: python -m pytest tests/unit/test_encoding_audit.py
-# The rest of the unit suite stays green; this file is the documented
-# exception.
+"""Pipenv on systems whose locale encoding is not UTF-8."""
 
+import io
 import locale
 import os
-import stat
+import subprocess
 import sys
 import types
-from pathlib import Path
+from unittest import mock
 
 import pytest
 
-# b"C:\\Users\\...python.exe" encoded in cp932 — not valid UTF-8.
-CP932_PATH = "C:\\Users\\テスト\\python.exe".encode("cp932")
+from pipenv import environments
+from pipenv.utils import PipenvConsole, funktools, virtualenv
+from pipenv.utils.venv_locator import VenvLocator
 
 
-def _write_executable(path: Path, body: str) -> None:
-    path.write_text(body)
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-def test_where_powershell_legacy_codepage_child(monkeypatch, tmp_path):
-    """PEP 686: a native ``where`` child emitting a legacy OEM code page
-    must not crash the caller.
-
-    On Windows, ``where.exe`` writes its output in the OEM code page
-    (cp932/cp936/cp1252), not UTF-8. Under PEP 686 (or any UTF-8-locale
-    host), ``subprocess.run(..., text=True)`` without ``encoding=`` decodes
-    as UTF-8, so non-ASCII path bytes raise UnicodeDecodeError. The current
-    code only catches (SubprocessError, FileNotFoundError), so the error
-    propagates out of ``_get_powershell_path()``.
-
-    Skips on hosts whose default text encoding is not UTF-8 (the mismatch
-    cannot manifest there).
-    """
-    if (locale.getencoding() or "").lower().replace("-", "") != "utf8":
-        pytest.skip("host does not decode subprocess text as UTF-8")
-
-    fake_dir = tmp_path / "bin"
-    fake_dir.mkdir()
-    fake = fake_dir / "where"
-    _write_executable(
-        fake,
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        f"sys.stdout.buffer.write({CP932_PATH!r} + b'\\n')\n",
+@pytest.mark.parametrize(
+    "codepage, output_encoding, path",
+    [
+        # The launcher bundled with Python writes UTF-8 on every system.
+        ("cp1252", "utf-8", "C:\\Users\\José\\python.exe"),
+        ("cp932", "utf-8", "C:\\Users\\テスト\\python.exe"),
+        # The Python install manager writes the ANSI code page.
+        ("cp1252", "cp1252", "C:\\Users\\José\\python.exe"),
+        ("cp932", "cp932", "C:\\Users\\テスト\\python.exe"),
+    ],
+)
+def test_py_launcher_path_is_decoded(monkeypatch, codepage, output_encoding, path):
+    stdout = f" -V:3.12 *        {path}\r\n".encode(output_encoding)
+    monkeypatch.setattr(locale, "getencoding", lambda: codepage)
+    monkeypatch.setattr(
+        virtualenv, "os", types.SimpleNamespace(name="nt", environ=os.environ)
     )
-    monkeypatch.setenv("PATH", f"{fake_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-
-    from pipenv.utils.funktools import _get_powershell_path
-
-    # Must not raise UnicodeDecodeError; any non-crashing outcome is fine.
-    _get_powershell_path()
-
-
-def test_py_launcher_list_paths_legacy_codepage(monkeypatch, tmp_path):
-    """PEP 686: ``py --list-paths`` on a localized Windows emits the OEM
-    code page; pipenv's subprocess_run forces encoding='utf-8', so a
-    non-ASCII path raises UnicodeDecodeError and find_python_from_py_launcher()
-    silently returns None (the broad ``except Exception`` swallows it).
-
-    Simulated cross-platform by faking the ``py`` launcher and forcing
-    os.name='nt'. Deterministic on every host because subprocess_run always
-    decodes UTF-8.
-    """
-    from pipenv.utils import virtualenv
-
-    fake_dir = tmp_path / "winbin"
-    fake_dir.mkdir()
-    fake_py = fake_dir / "py"
-    line = b"-V:3.12 *  " + CP932_PATH + b"\n"
-    _write_executable(
-        fake_py,
-        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({line!r})\n",
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, stdout, b""),
     )
 
-    monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setenv("PATH", f"{fake_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-
-    result = virtualenv.find_python_from_py_launcher("3.12")
-    # A correct implementation returns the decoded path (possibly with
-    # replacement characters); returning None means the launcher output was
-    # dropped on the floor.
-    assert result is not None
+    assert virtualenv.find_python_from_py_launcher("3.12") == path
 
 
-def test_icacls_invocation_uses_os_codepage_not_preferredencoding(monkeypatch, tmp_path):
-    """PEP 686 semantics: locale.getpreferredencoding() returns UTF-8 under
-    UTF-8 mode, while icacls.exe emits the OEM/ANSI code page. The encoding
-    handed to subprocess must be locale.getencoding().
+def test_powershell_is_found_on_path_without_decoding_output(monkeypatch):
+    path = "C:\\ツール\\powershell.exe"
+    monkeypatch.setattr(funktools, "_walk_for_powershell", lambda path: None)
+    monkeypatch.setattr(funktools.shutil, "which", {"powershell": path}.get)
+    monkeypatch.setattr(subprocess, "run", mock.Mock(side_effect=AssertionError))
 
-    Simulates PEP 686 (getpreferredencoding -> 'utf-8') against a Japanese
-    Windows box (getencoding -> 'cp932').
-    """
-    from pipenv.utils import funktools
+    assert funktools._get_powershell_path() == path
 
-    monkeypatch.setattr(locale, "getpreferredencoding", lambda *a, **k: "utf-8")
-    monkeypatch.setattr(locale, "getencoding", lambda *a, **k: "cp932")
 
-    class FakeOs:
+def test_icacls_output_uses_the_locale_encoding_in_utf8_mode(monkeypatch, tmp_path):
+    # In UTF-8 mode, the default from Python 3.15 on, only getencoding()
+    # still returns the code page.
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda *args: "utf-8")
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp932")
+
+    class WindowsOs:
         name = "nt"
 
         def __getattr__(self, name):
             return getattr(os, name)
 
-    monkeypatch.setattr(funktools, "os", FakeOs())
+    monkeypatch.setattr(funktools, "os", WindowsOs())
     monkeypatch.setattr(funktools, "_get_current_user", lambda: "S-1-5-fake")
     monkeypatch.setattr(funktools, "_find_icacls_exe", lambda: "icacls")
-
-    recorded = {}
-
-    def fake_run(cmd, **kwargs):
-        recorded["encoding"] = kwargs.get("encoding")
-        return types.SimpleNamespace(returncode=0, stderr="", stdout="")
-
-    monkeypatch.setattr("subprocess.run", fake_run)
+    run = mock.Mock(return_value=types.SimpleNamespace(returncode=0, stderr=""))
+    monkeypatch.setattr(subprocess, "run", run)
 
     target = tmp_path / "somefile"
     target.write_text("x")
     funktools.set_write_bit(target)
 
-    assert recorded["encoding"] == "cp932"
+    assert run.call_args.kwargs["encoding"] == "cp932"
+    assert run.call_args.kwargs["errors"] == "replace"
+
+
+@pytest.mark.parametrize(
+    "script, exists", [("activate_this.py", True), ("python", False)]
+)
+def test_virtualenv_without_shell_scripts_exists(monkeypatch, tmp_path, script, exists):
+    # virtualenv writes only activate_this.py when the filesystem encoding
+    # cannot represent the path as UTF-8.
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    (scripts / script).touch()
+    monkeypatch.setattr(VenvLocator, "location", tmp_path)
+    monkeypatch.setattr(VenvLocator, "scripts_location", scripts)
+
+    assert VenvLocator(mock.Mock()).exists is exists
+
+
+@pytest.mark.parametrize(
+    "encodings, expected",
+    [
+        (("utf-8", "utf-8"), True),
+        (("iso8859-1", "utf-8"), False),
+        (("utf-8", "cp1252"), False),
+    ],
+)
+def test_can_encode_requires_every_stream(encodings, expected):
+    streams = [io.TextIOWrapper(io.BytesIO(), encoding=name) for name in encodings]
+    assert environments._can_encode("✔✘", *streams) is expected
+
+
+def test_can_encode_accepts_missing_streams():
+    # pythonw.exe sets sys.stdout and sys.stderr to None.
+    assert environments._can_encode("✔", None, io.StringIO())
+
+
+@pytest.mark.parametrize("encoding, marker", [("iso8859-1", ""), ("utf-8", "✔ ")])
+@pytest.mark.skipif(os.name == "nt", reason="Windows never shows emojis by default")
+def test_status_text_fits_the_output_encoding(encoding, marker):
+    drop = {"CI", "TF_BUILD", "PIPENV_HIDE_EMOJIS"}
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    code = "from pipenv import environments as e; print(e.PIPENV_SPINNER_OK_TEXT.format('ok'))"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        env={**env, "PYTHONIOENCODING": encoding},
+    )
+    assert result.stdout.decode(encoding).strip() == f"{marker}ok"
+
+
+@pytest.mark.parametrize(
+    "encoding, expected",
+    [("cp1252", "\\u2714 José \\u6570"), ("utf-8", "✔ José 数")],
+)
+def test_console_escapes_what_stdout_cannot_encode(monkeypatch, encoding, expected):
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    PipenvConsole(highlight=False).print("✔ José 数")
+
+    assert stdout.buffer.getvalue().decode(encoding).strip() == expected
+
+
+@pytest.mark.parametrize(
+    "encoding, spinner", [("iso8859-1", "bouncingBar"), ("utf-8", "dots")]
+)
+@pytest.mark.skipif(os.name == "nt", reason="Windows always uses the ASCII spinner")
+def test_default_spinner_fits_stdout(monkeypatch, encoding, spinner):
+    for name in ("PIPENV_NOSPIN", "PIPENV_SPINNER", "CI", "TF_BUILD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(environments, "PIPENV_IS_CI", False)
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BytesIO(), encoding=encoding))
+
+    assert environments.Setting().PIPENV_SPINNER == spinner

@@ -5,6 +5,7 @@ A small collection of useful functional tools for working with iterables.
 import errno
 import locale
 import os
+import shutil
 import stat
 import subprocess
 import time
@@ -193,7 +194,7 @@ def _get_powershell_path():
     """
     Find the path to powershell.exe on Windows systems.
 
-    Searches in common Windows directories first, then falls back to using 'where' command.
+    Searches in common Windows directories first, then falls back to PATH.
 
     :return: Path to powershell.exe as a string if found, None otherwise
     """
@@ -209,25 +210,9 @@ def _get_powershell_path():
         if powershell_path:
             return str(powershell_path)
 
-    # Fall back to using the 'where' command; where.exe emits the OEM code
-    # page on localized Windows, so decode with the OS locale encoding and
-    # replace undecodable bytes rather than crashing on legacy code pages.
-    try:
-        powershell_result = subprocess.run(
-            ["where", "powershell"],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding=locale.getencoding(),
-            errors="replace",
-        )
-
-        if powershell_result.stdout:
-            return powershell_result.stdout.strip()
-    except (subprocess.SubprocessError, FileNotFoundError):
-        pass  # PowerShell discovery is best-effort.
-
-    return None
+    # Search PATH in-process: the output of where.exe would have to be decoded
+    # from a code page that Python cannot reliably determine.
+    return shutil.which("powershell")
 
 
 def _get_sid_with_powershell():
@@ -382,14 +367,16 @@ def set_write_bit(fn: str | Path) -> None:
                 # >>> import locale
                 # >>> locale.getencoding()
                 # "cp932" (Shift-JIS)
-                # (getencoding() ignores UTF-8 mode; getpreferredencoding()
-                # returns UTF-8 under PEP 686, which misdecodes icacls output)
+                # (getpreferredencoding() returns "utf-8" in UTF-8 mode, the
+                # default from Python 3.15 on.)
                 # >>> import sys
                 # >>> sys.getdefaultencoding()
                 # "utf-8"
                 # >>> sys.stdout.encoding
                 # "UTF8"
                 encoding=locale.getencoding(),
+                # Only the exit code and whether stderr is empty matter.
+                errors="replace",
                 check=False,
             )
             if not c.stderr and c.returncode == 0:
