@@ -5,12 +5,14 @@ import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from functools import cache
 from json import JSONDecodeError
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
 from pipenv.patched.pip._internal.req.req_install import InstallRequirement
+from pipenv.patched.pip._vendor.packaging.markers import Marker
 from pipenv.resolver.schema import LockedRequirement
 from pipenv.utils import pipfile_models
 from pipenv.utils.dependencies import (
@@ -42,7 +44,9 @@ def merge_markers(entry, markers):
             entry["markers"] = f"({entry['markers']}) and ({marker})"
 
 
-def get_locked_dep(project, dep, pipfile_section, current_entry=None):
+def get_locked_dep(
+    project, dep, pipfile_section, current_entry=None, *, marker_environment=None
+):
     # initialize default values
     is_top_level = False
 
@@ -61,6 +65,22 @@ def get_locked_dep(project, dep, pipfile_section, current_entry=None):
                         for k, v in pipfile_entry.items()
                         if k not in ("version", "ref")
                     }
+                    manifest_marker = (
+                        translate_markers(pipfile_entry).get("markers")
+                        if marker_environment is not None
+                        else None
+                    )
+                    resolved_marker = dep.get("markers")
+                    if manifest_marker and manifest_marker != resolved_marker:
+                        environment = marker_environment()
+                        if not Marker(manifest_marker).evaluate(environment) and (
+                            not resolved_marker
+                            or Marker(resolved_marker).evaluate(environment)
+                        ):
+                            # The resolver reached the package through an active
+                            # dependency. The inactive direct entry does not apply.
+                            is_top_level = False
+                            break
                     dep.update(pipfile_entry)
                 break
 
@@ -101,6 +121,11 @@ def prepare_lockfile(
     """
     if old_lock_data is None:
         old_lock_data = {}
+
+    @cache
+    def marker_environment():
+        return project.lockfile._pylock_marker_environment()
+
     for dep in results:
         if not dep:
             continue
@@ -116,7 +141,15 @@ def prepare_lockfile(
         current_entry = None
         if dep_name in old_lock_data:
             current_entry = old_lock_data[dep_name]
-        lockfile_entry = get_locked_dep(project, dep_dict, pipfile, current_entry)
+        lockfile_entry = get_locked_dep(
+            project,
+            dep_dict,
+            pipfile,
+            current_entry,
+            marker_environment=marker_environment
+            if isinstance(dep, LockedRequirement)
+            else None,
+        )
 
         # If the current dependency doesn't exist in the lockfile, add it
         if dep_name not in lockfile_section:

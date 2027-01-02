@@ -10,8 +10,10 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from pipenv.patched.pip._vendor.packaging import tags
 from pipenv.patched.pip._vendor.packaging.markers import (
     InvalidMarker,
     Marker,
@@ -106,19 +108,60 @@ def _wheel_platforms(tag: str) -> list[dict[str, str]] | None:
     )
 
 
-def _supports_platform(link: Any, markers: str) -> bool:
-    """Whether a file can be installed on a platform that the marker allows."""
+@lru_cache(maxsize=64)
+def _cpython_wheel_tags(python: tuple[int, ...]) -> frozenset[tags.Tag]:
+    """Build interpreter and ABI tags independently of the locking machine."""
+    interpreter = f"cp{''.join(map(str, python))}"
+    abis = [interpreter]
+    if python < (3, 8):
+        abis.append(f"{interpreter}m")
+    if python < (3, 3):
+        abis.append(f"{interpreter}mu")
+    supported = set(tags.cpython_tags(python, abis, ["any"]))
+    if python >= (3, 13):
+        supported.update(tags.cpython_tags(python, [f"{interpreter}t"], ["any"]))
+    return frozenset(supported)
+
+
+def _supports_wheel(link: Any, markers: str, python: str) -> bool:
     if not link.is_wheel:
         return True
     from pipenv.patched.pip._internal.models.wheel import Wheel
 
     nodes = Marker(markers)._markers
-    for tag in {tag.platform for tag in Wheel(link.filename).file_tags}:
-        platforms = _wheel_platforms(tag)
-        if platforms is None or any(
-            _clauses_hold(nodes, set(platform), platform) for platform in platforms
-        ):
-            return True  # This includes "any", and tags that are not known here.
+    environment = _target_environment(python)
+    version = Version(python).release[:2]
+    generic = set(tags.compatible_tags(version, platforms=["any"]))
+    cpython = _cpython_wheel_tags(version)
+    for tag in Wheel(link.filename).file_tags:
+        portable_tag = tags.Tag(tag.interpreter, tag.abi, "any")
+        if tag.interpreter.startswith("cp"):
+            if portable_tag not in cpython:
+                continue
+            implementation = {
+                "implementation_name": "cpython",
+                "platform_python_implementation": "CPython",
+            }
+        elif tag.interpreter.startswith("py"):
+            if portable_tag not in generic:
+                continue
+            implementation = {}
+        else:
+            # Implementation-specific wheels (such as pp311) still name a
+            # Python major/minor even when their ABI differs from CPython's.
+            minor_version = "".join(map(str, version))
+            if not tag.interpreter.endswith(minor_version):
+                continue
+            implementation = (
+                {"implementation_name": "pypy", "platform_python_implementation": "PyPy"}
+                if tag.interpreter.startswith("pp")
+                else {}
+            )
+        for platform in _wheel_platforms(tag.platform) or [{}]:
+            target = {**environment, **platform, **implementation}
+            variables = _PYTHON_VARIABLES | platform.keys() | implementation.keys()
+            if _clauses_hold(nodes, variables, target):
+                return True
     return False
 
 
@@ -137,9 +180,13 @@ def _python_for_marker(markers: str, environment: Mapping[str, Any]) -> str | No
         version = Version(python_version)
         return abs(version.major - target.major), abs(version.minor - target.minor)
 
-    # A marker can also allow only a certain patch release.
-    named = re.findall(r"\b\d+\.\d+\.\d+\b", markers)
-    versions = [*(f"{version}.0" for version in _PYTHON_VERSIONS), *named]
+    # Sample either side of a patch boundary as well as the boundary itself.
+    # A strict interval can exclude both the named version and the .0 release.
+    versions = dict.fromkeys(f"{version}.0" for version in _PYTHON_VERSIONS)
+    for major, minor, patch in re.findall(r"\b(\d+)\.(\d+)\.(\d+)\b", markers):
+        for offset in (0, 1, -1):
+            if (adjacent := int(patch) + offset) >= 0:
+                versions[f"{major}.{minor}.{adjacent}"] = None
     for full_version in sorted(versions, key=distance):
         if _python_clauses_hold(nodes, _target_environment(full_version)):
             return full_version
@@ -203,17 +250,21 @@ def _pin(
         # This finder does not check the compatibility with this platform. So
         # check Requires-Python, and that the version has a file for a platform
         # of the marker: the newest one may have dropped it.
-        found = resolver.hash_finder.find_best_candidate(entry.name, specifier)
-        versions = [
-            candidate.version
-            for candidate in found.applicable_candidates
+        finder = resolver.hash_finder
+        candidates = [
+            candidate
+            for candidate in finder.find_all_candidates(entry.name)
             if not candidate.link.is_yanked
             and _supports_python(candidate.link.requires_python, python)
-            and _supports_platform(candidate.link, entry.markers or "")
+            and _supports_wheel(candidate.link, entry.markers or "", python)
         ]
-        if not versions:
+        # Apply the finder's release policy after checking the target, so an
+        # incompatible final release cannot suppress a compatible prerelease.
+        evaluator = finder.make_candidate_evaluator(entry.name, specifier)
+        applicable = evaluator.get_applicable_candidates(candidates)
+        if not applicable:
             return None
-        version = str(max(versions))
+        version = str(max(candidate.version for candidate in applicable))
     pinned = f"=={version}"
     hashes = resolver.collect_hashes(install_req_from_line(f"{entry.name}{pinned}"))
     return replace(entry, version=pinned, hashes=tuple(sorted(hashes or ())))

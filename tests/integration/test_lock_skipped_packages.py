@@ -134,7 +134,14 @@ parent = "*"
     assert "markers" not in lockfile["develop"]["skipped"]
 
 
-def test_pin_matches_the_version_that_another_package_needs(lock):
+@pytest.mark.parametrize(
+    "marker",
+    [
+        f"""sys_platform = "== '{OTHER}'" """,
+        f"""markers = "sys_platform == '{OTHER}'" """,
+    ],
+)
+def test_pin_matches_the_version_that_another_package_needs(lock, marker):
     lockfile, _ = lock(
         [
             _package("skipped", "1.0"),
@@ -144,11 +151,12 @@ def test_pin_matches_the_version_that_another_package_needs(lock):
         f"""
 [packages]
 parent = "*"
-skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
+skipped = {{version = "*", {marker}}}
 """,
     )
     assert lockfile["default"]["skipped"]["version"] == "==1.0"
     assert lockfile["default"]["skipped"]["hashes"]
+    assert "markers" not in lockfile["default"]["skipped"]
 
 
 def test_missing_package_does_not_fail_the_lock(lock):
@@ -180,6 +188,56 @@ skipped = {{version = "*", sys_platform = "== '{OTHER}'"}}
     )
     assert lockfile["default"]["skipped"]["version"] == "==1.0"
     assert lockfile["default"]["skipped"]["hashes"]
+
+
+@pytest.mark.parametrize(
+    ("specifier", "marker", "releases", "expected"),
+    [
+        (
+            "*",
+            f"sys_platform == '{OTHER}' and python_version == '3.11'",
+            [("1.0", "cp311-cp311"), ("2.0", "cp312-cp312")],
+            "1.0",
+        ),
+        (
+            ">=1",
+            (
+                f"sys_platform == '{OTHER}' and python_full_version > '3.11.4' "
+                "and python_version == '3.11'"
+            ),
+            [("1.0", "py3-none")],
+            "1.0",
+        ),
+        (
+            ">=1.0rc1",
+            f"sys_platform == '{OTHER}'",
+            [("1.0rc1", "py3-none"), ("2.0", "py3-none-manylinux_2_17_x86_64")],
+            "1.0rc1",
+        ),
+    ],
+)
+def test_pin_uses_a_release_compatible_with_the_marker(
+    lock, specifier, marker, releases, expected
+):
+    target = "win_amd64" if OTHER == "win32" else "macosx_11_0_arm64"
+    lockfile, pylock = lock(
+        [
+            _package(
+                "skipped", version, tag=f"{tag}-{target}" if tag.count("-") == 1 else tag
+            )
+            for version, tag in releases
+        ],
+        f"""
+[packages]
+skipped = {{version = "{specifier}", markers = "{marker}"}}
+""",
+        "use_pylock = true",
+    )
+    assert lockfile["default"]["skipped"]["version"] == f"=={expected}"
+    assert lockfile["default"]["skipped"]["hashes"]
+    assert [(package["name"], package["version"]) for package in pylock.packages] == [
+        ("skipped", expected)
+    ]
 
 
 @pytest.mark.parametrize(

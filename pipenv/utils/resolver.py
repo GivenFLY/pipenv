@@ -1193,29 +1193,34 @@ class Resolver:
         T_F.3.
         """
         results: dict[str, dict[str, Any]] = {}
-        resolved_skipped: dict[str, InstallRequirement] = {}
+        active_transitives = set()
 
         # Handle resolved packages
         for ireq in self.resolved_tree:
-            if pep423_name(ireq.name) in self.skipped:
-                resolved_skipped[pep423_name(ireq.name)] = ireq
-                continue
-
+            name = pep423_name(ireq.name)
             collected_hashes = self.hashes.get(ireq, set())
             if collected_hashes:
                 collected_hashes = sorted(collected_hashes)
 
-            name = pep423_name(ireq.name)
             pipfile_entry = (
                 self.pipfile_entries.get(ireq.name)
                 or self.pipfile_entries.get(name)
                 or {}
             )
+            markers_lookup = self.markers_lookup
+            if name in self.skipped:
+                if isinstance(pipfile_entry, dict) and pipfile_entry.get("skip_resolver"):
+                    continue
+                # This direct requirement was inactive, but the resolver found
+                # the package through an active dependency. Keep its markers.
+                active_transitives.add(name)
+                pipfile_entry = {}
+                markers_lookup = {}
             try:
                 locked = LockedRequirement.from_install_requirement(
                     ireq,
                     sources_lookup=self.index_lookup,
-                    markers_lookup=self.markers_lookup,
+                    markers_lookup=markers_lookup,
                     pipfile_entry=pipfile_entry
                     if isinstance(pipfile_entry, dict)
                     else None,
@@ -1238,23 +1243,12 @@ class Resolver:
 
         # Handle skipped packages
         for req_name in self.skipped:
+            if req_name in active_transitives:
+                continue
             install_req = self.install_reqs[req_name]
             pipfile_entry = self.pipfile_entries.get(req_name, {})
 
             name, entry = self.clean_skipped_result(req_name, install_req, pipfile_entry)
-
-            # Another package needs it here, so the lock must keep that version.
-            resolved = resolved_skipped.get(req_name)
-            if (
-                resolved is not None
-                and entry.get("version")
-                and not install_req.link
-                and is_pinned_requirement(resolved)
-            ):
-                version = next(iter(resolved.specifier)).version
-                if install_req.specifier.contains(version, prereleases=True):
-                    entry["version"] = f"=={version}"
-                    entry["hashes"] = sorted(self.hashes.get(resolved, ()))
 
             if name in results:
                 results[name].update(entry)

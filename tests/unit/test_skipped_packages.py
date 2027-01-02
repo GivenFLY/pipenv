@@ -1,11 +1,12 @@
 """Packages that their marker excludes here are pinned for other platforms."""
 
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
-from pipenv.patched.pip._vendor.packaging.version import Version
+from pipenv.patched.pip._internal.index.package_finder import CandidateEvaluator
+from pipenv.patched.pip._internal.models.candidate import InstallationCandidate
+from pipenv.patched.pip._internal.models.link import Link
 from pipenv.resolver.schema import LockedRequirement
 from pipenv.utils import skipped
 
@@ -13,20 +14,25 @@ ENVIRONMENT = skipped._target_environment("3.13.1")
 ELSEWHERE = "sys_platform == 'elsewhere'"
 
 
-def _candidate(version, requires_python=None, yanked=False, platform=None):
-    link = SimpleNamespace(
-        requires_python=requires_python,
-        is_yanked=yanked,
-        is_wheel=platform is not None,
-        filename=f"pkg-{version}-cp311-cp311-{platform}.whl",
+def _candidate(
+    version, requires_python=None, yanked=False, platform=None, tag="py3-none"
+):
+    filename = (
+        f"pkg-{version}-{tag}-{platform}.whl" if platform else f"pkg-{version}.tar.gz"
     )
-    return SimpleNamespace(version=Version(version), link=link)
+    link = Link(
+        f"https://example.invalid/{filename}",
+        requires_python=requires_python,
+        yanked_reason="" if yanked else None,
+    )
+    return InstallationCandidate("pkg", version, link)
 
 
 def _resolver(*candidates):
     resolver = mock.Mock()
-    resolver.hash_finder.find_best_candidate.return_value = SimpleNamespace(
-        applicable_candidates=list(candidates)
+    resolver.hash_finder.find_all_candidates.return_value = list(candidates)
+    resolver.hash_finder.make_candidate_evaluator.side_effect = lambda name, specifier: (
+        CandidateEvaluator.create(name, specifier=specifier, ignore_compatibility=True)
     )
     resolver.collect_hashes.return_value = {"sha256:b", "sha256:a"}
     return resolver
@@ -44,6 +50,7 @@ def _resolver(*candidates):
         (f"({ELSEWHERE} or os_name == 'x') and python_version == '3.14'", "3.14.0"),
         ("'3.11' == python_version", "3.11.0"),
         ("python_full_version == '3.11.4'", "3.11.4"),
+        ("python_full_version > '3.11.4' and python_version == '3.11'", "3.11.5"),
         ("python_version < '2'", None),
     ],
 )
@@ -88,7 +95,24 @@ INTEL_MAC = "sys_platform == 'darwin' and platform_machine == 'x86_64'"
 )
 def test_supports_platform(markers, platform, expected):
     link = _candidate("1.0", platform=platform).link
-    assert skipped._supports_platform(link, markers) is expected
+    assert skipped._supports_wheel(link, markers, "3.11.0") is expected
+
+
+@pytest.mark.parametrize(
+    ("python", "tag", "expected"),
+    [
+        ("3.11.5", "cp311-cp311", True),
+        ("3.11.5", "cp312-cp312", False),
+        ("3.11.5", "cp310-abi3", True),
+        ("3.11.5", "cp311-cp311t", False),
+        ("3.11.5", "py2-none", False),
+        ("3.7.0", "cp37-cp37m", True),
+        ("2.7.0", "cp27-cp27mu", True),
+    ],
+)
+def test_supports_wheel_interpreter_and_abi(python, tag, expected):
+    link = _candidate("1.0", platform="win_amd64", tag=tag).link
+    assert skipped._supports_wheel(link, "sys_platform == 'win32'", python) is expected
 
 
 def test_pin_needs_a_file_for_the_platform():
