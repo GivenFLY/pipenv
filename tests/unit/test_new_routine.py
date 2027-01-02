@@ -1,5 +1,6 @@
 """Tests for ``pipenv new`` (``pipenv.routines.new.do_new``)."""
 
+import io
 import socket
 import sys
 import tomllib
@@ -37,7 +38,7 @@ def test_default_run_creates_library_setuptools(tmp_path, monkeypatch, capsys):
     assert not (root / "Pipfile.lock").exists()
     assert not (root / ".venv").exists()
     out = capsys.readouterr().out
-    assert "my-library → my_library" in out
+    assert "my-library -> my_library" in out
     assert "Next: cd my-library && pipenv install" in out
 
 
@@ -59,8 +60,21 @@ def test_app_prints_no_import_mapping(tmp_path, monkeypatch, capsys):
 
     assert code == 0
     out = capsys.readouterr().out
-    assert "→" not in out
+    assert "->" not in out
     assert "requires-python: >=3.11" in out
+
+
+def test_library_is_created_with_cp1252_stdout(tmp_path, monkeypatch):
+    # On Windows, piped or redirected stdout uses the code page, e.g. cp1252.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    code = _run(tmp_path, monkeypatch, "my-library")
+
+    assert code == 0
+    assert (tmp_path / "my-library" / "pyproject.toml").is_file()
+    stdout.flush()
+    assert "my-library -> my_library" in stdout.buffer.getvalue().decode("cp1252")
 
 
 def test_hatchling_backend(tmp_path, monkeypatch):

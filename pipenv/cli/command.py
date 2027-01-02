@@ -893,7 +893,7 @@ def cmd_pylock(args, state):
             pylock_file = PylockFile.from_path(pylock_path)
             pylock_file.validate()
             console.print(
-                f"✓ Valid pylock.toml (version {pylock_file.lock_version})",
+                f"Valid pylock.toml (version {pylock_file.lock_version})",
                 style="bold green",
                 markup=False,
                 emoji=False,
