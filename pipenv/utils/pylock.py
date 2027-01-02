@@ -258,6 +258,9 @@ class PylockFile:
         pipfile_hash = meta.get("hash", {}).get("sha256")
         if pipfile_hash:
             tool_metadata["pipfile_hash"] = pipfile_hash
+        transitive_pins = meta.get("transitive_pins")
+        if transitive_pins:
+            tool_metadata["transitive_pins"] = transitive_pins
         pylock_data["tool"] = {"pipenv": tool_metadata}
 
         instance = cls(path=pylock_path, data=pylock_data)
@@ -1399,6 +1402,10 @@ class PylockFile:
             "default": {},
             "develop": {},
         }
+
+        transitive_pins = self._pipenv_tool.get("transitive_pins")
+        if isinstance(transitive_pins, dict):
+            lockfile["_meta"]["transitive_pins"] = copy.deepcopy(transitive_pins)
 
         # Add Python version requirement if present
         if self.requires_python:

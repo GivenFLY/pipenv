@@ -187,7 +187,10 @@ def resolve_candidate(project, system, pypi_mirror, original, original_extras):
     )
     if not has_category_pins and not any(extras.values()):
         raise ValueError("Refusing to replace the lock with an empty resolution.")
+    transitive_pins = candidate.get("_meta", {}).get("transitive_pins")
     candidate["_meta"] = lock.meta()
+    if transitive_pins:
+        candidate["_meta"]["transitive_pins"] = transitive_pins
     if candidate["_meta"]["hash"]["sha256"] != recorded:
         raise ValueError("Pipfile changed during resolution. Run pipenv lock again.")
     return candidate, extras

@@ -14,6 +14,7 @@ from pipenv.utils.dependencies import (
     filter_disjoint_platform_constraints,
     get_pipfile_category_using_lockfile_section,
 )
+from pipenv.utils.locking import pack_transitive_pins, unpack_transitive_pins
 from pipenv.utils.project_formats import combine_default_and_extras
 
 
@@ -576,7 +577,9 @@ def do_lock(project, ctx: RoutineContext):
             lockfile_categories.insert(0, "default")
     manifest_changed = project.lockfile.hash() != project.pipfile.calculate_hash()
     # Create the lockfile.
-    lockfile = project.lockfile.as_dict(categories=lockfile_categories)
+    lockfile = unpack_transitive_pins(
+        project.lockfile.as_dict(categories=lockfile_categories)
+    )
     for category in lockfile_categories:
         for k, v in lockfile.get(category, {}).copy().items():
             if not hasattr(v, "keys"):
@@ -740,6 +743,7 @@ def do_lock(project, ctx: RoutineContext):
                         lockfile.get("default", {}),
                         lockfile[category],
                         dev_statuses=lock_context.statuses.get(category),
+                        project=project,
                     )
                 )
     # Several categories can lock the same project. Keep stdout machine-readable.
@@ -790,12 +794,21 @@ def do_lock(project, ctx: RoutineContext):
                 style="bold",
             )
     else:
-        return lockfile
+        return pack_transitive_pins(lockfile)
     return None
 
 
-def overwrite_with_default(default, dev, *, dev_statuses=None):
-    for pkg in set(dev) & set(default):
+def overwrite_with_default(default, dev, *, dev_statuses=None, project=None):
+    shared = set(dev) & set(default)
+    if project is not None and any(
+        default[pkg].get("markers") or dev[pkg].get("markers") for pkg in shared
+    ):
+        from pipenv.routines.update import _get_active_pins
+
+        # Each category already selected its own pin for inactive entries.
+        active_default, active_dev = _get_active_pins(project, default, dev)
+        shared &= active_default.keys() & active_dev.keys()
+    for pkg in shared:
         if not disjoint_platforms(default[pkg], dev[pkg]):
             dev[pkg] = default[pkg]
             # The replaced source's status no longer applies to this pin.

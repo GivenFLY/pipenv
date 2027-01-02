@@ -1,21 +1,30 @@
 import copy
+import hashlib
 import itertools
+import json
 import os
 import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from functools import cache
 from json import JSONDecodeError
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
+from pipenv.exceptions import ResolutionFailure
 from pipenv.patched.pip._internal.req.req_install import InstallRequirement
+from pipenv.patched.pip._vendor.packaging.markers import Marker
+from pipenv.patched.pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
+from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
+from pipenv.patched.pip._vendor.packaging.version import InvalidVersion
 from pipenv.resolver.schema import LockedRequirement
-from pipenv.utils import pipfile_models
+from pipenv.utils import err, pipfile_models
 from pipenv.utils.dependencies import (
     clean_resolved_dep,
     expansive_install_req_from_line,
+    get_constraints_from_deps,
     is_editable,
     is_vcs,
     merge_items,
@@ -42,26 +51,162 @@ def merge_markers(entry, markers):
             entry["markers"] = f"({entry['markers']}) and ({marker})"
 
 
-def get_locked_dep(project, dep, pipfile_section, current_entry=None):
+def transitive_pin_fingerprint(entries):
+    """Identify the manifest category in which a transitive pin was resolved.
+
+    The lock is shared, so this must not depend on the machine that wrote it.
+    """
+    content = json.dumps(dict(entries), sort_keys=True, default=str)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def pack_transitive_pins(lockfile):
+    """Return the lock with the evidence for transitive pins in ``_meta``.
+
+    Lock entries are installed as Pipfile entries, which reject unknown keys, also
+    in released versions of Pipenv. All of them ignore unknown keys in ``_meta``.
+    """
+    meta = dict(lockfile.get("_meta") or {})
+    recorded = meta.pop("transitive_pins", None)
+    recorded = recorded if isinstance(recorded, dict) else {}
+    packed = {}
+    transitive_pins = {}
+    for section, pins in lockfile.items():
+        if section == "_meta" or not isinstance(pins, dict):
+            packed[section] = pins
+            continue
+        known = recorded.get(section)
+        known = known if isinstance(known, dict) else {}
+        packed[section] = {}
+        evidence = {}
+        for name, pin in pins.items():
+            key = canonicalize_name(name)
+            if isinstance(pin, dict):
+                if "transitive" in pin:
+                    pin = dict(pin)
+                    item = {
+                        "version": pin.get("version"),
+                        "fingerprint": pin.pop("transitive"),
+                    }
+                else:
+                    item = known.get(key)
+                if isinstance(item, dict) and item.get("version") == pin.get("version"):
+                    evidence[key] = item
+            packed[section][name] = pin
+        if evidence:
+            transitive_pins[section] = evidence
+    if transitive_pins:
+        meta["transitive_pins"] = transitive_pins
+    if "_meta" in lockfile or meta:
+        packed["_meta"] = meta
+    return packed
+
+
+def unpack_transitive_pins(lockfile):
+    """Move the evidence from ``_meta`` to the pins, to lock some of them again.
+
+    Only for a lock that is checked and written, not for one that is installed.
+    """
+    recorded = lockfile.get("_meta", {}).pop("transitive_pins", None)
+    if not isinstance(recorded, dict):
+        return lockfile
+    for section, evidence in recorded.items():
+        pins = lockfile.get(section)
+        if not isinstance(pins, dict) or not isinstance(evidence, dict):
+            continue
+        for name, pin in pins.items():
+            item = evidence.get(canonicalize_name(name))
+            if (
+                isinstance(pin, dict)
+                and isinstance(item, dict)
+                and isinstance(item.get("fingerprint"), str)
+                and item.get("version") == pin.get("version")
+            ):
+                pin["transitive"] = item["fingerprint"]
+    return lockfile
+
+
+def _manifest_accepts_index_pin(dep, name, pipfile_entry):
+    if any(
+        is_vcs(entry) or {"path", "uri", "file"} & entry.keys()
+        for entry in (dep, pipfile_entry)
+    ):
+        return None
+    version = dep.get("version")
+    if not version:
+        return None
+    name = canonicalize_name(name)
+    constraint = next(iter(get_constraints_from_deps({name: pipfile_entry})), None)
+    if constraint is None:
+        return None
+    try:
+        return SpecifierSet(constraint.removeprefix(name)).contains(
+            version.removeprefix("=="), prereleases=True
+        )
+    except (InvalidSpecifier, InvalidVersion):
+        return None
+
+
+def get_locked_dep(
+    project, dep, pipfile_section, current_entry=None, *, marker_environment=None
+):
     # initialize default values
     is_top_level = False
+    transitive_fingerprint = None
 
     # if the dependency has a name, find corresponding entry in pipfile
     if isinstance(dep, dict) and dep.get("name"):
         dep_name = pep423_name(dep["name"])
+        canonical = canonicalize_name(dep_name)
         for pipfile_key, pipfile_entry in pipfile_section.items():
-            if pep423_name(pipfile_key) == dep_name or pipfile_key == dep_name:
+            if canonicalize_name(pipfile_key) == canonical:
                 is_top_level = True
                 if isinstance(pipfile_entry, dict):
-                    # Copy before mutating: pipfile_section is the cached
-                    # parsed_pipfile, so popping in place strips the original
-                    # Pipfile entry and corrupts the next write_toml.
-                    pipfile_entry = {
-                        k: v
-                        for k, v in pipfile_entry.items()
-                        if k not in ("version", "ref")
-                    }
-                    dep.update(pipfile_entry)
+                    manifest_marker = (
+                        translate_markers(pipfile_entry).get("markers")
+                        if marker_environment is not None
+                        else None
+                    )
+                    resolved_marker = dep.get("markers")
+                    if manifest_marker and manifest_marker != resolved_marker:
+                        environment = marker_environment()
+                        if not Marker(manifest_marker).evaluate(environment) and (
+                            not resolved_marker
+                            or Marker(resolved_marker).evaluate(environment)
+                        ):
+                            accepts_pin = _manifest_accepts_index_pin(
+                                dep, pipfile_key, pipfile_entry
+                            )
+                            if accepts_pin is False:
+                                message = (
+                                    f"{dep_name!r} resolved to {dep['version']} through an "
+                                    f"active dependency, but the Pipfile requires "
+                                    f"{pipfile_entry['version']!r} for {manifest_marker}. "
+                                    "A lockfile category can record only one pin per package."
+                                )
+                                err.print(message, style="red", markup=False, emoji=False)
+                                raise ResolutionFailure(message)
+                            if accepts_pin:
+                                index = pipfile_entry.get("index")
+                                if resolved_marker and (
+                                    not index or index == dep.get("index")
+                                ):
+                                    dep["markers"] = (
+                                        f"({resolved_marker}) or ({manifest_marker})"
+                                    )
+                                transitive_fingerprint = transitive_pin_fingerprint(
+                                    pipfile_section
+                                )
+                            is_top_level = False
+                            break
+                    # Keep the cached Pipfile entry intact for later writes.
+                    dep.update(
+                        {
+                            k: v
+                            for k, v in pipfile_entry.items()
+                            if k not in ("version", "ref")
+                        }
+                    )
                 break
 
     # clean the dependency
@@ -69,6 +214,8 @@ def get_locked_dep(project, dep, pipfile_section, current_entry=None):
 
     # get the lockfile version and compare with pipfile version
     lockfile_name, lockfile_dict = lockfile_entry.copy().popitem()
+    if transitive_fingerprint is not None:
+        lockfile_dict["transitive"] = transitive_fingerprint
     lockfile_entry[lockfile_name] = lockfile_dict
 
     return lockfile_entry
@@ -101,6 +248,11 @@ def prepare_lockfile(
     """
     if old_lock_data is None:
         old_lock_data = {}
+
+    @cache
+    def marker_environment():
+        return project.lockfile._pylock_marker_environment()
+
     for dep in results:
         if not dep:
             continue
@@ -116,7 +268,15 @@ def prepare_lockfile(
         current_entry = None
         if dep_name in old_lock_data:
             current_entry = old_lock_data[dep_name]
-        lockfile_entry = get_locked_dep(project, dep_dict, pipfile, current_entry)
+        lockfile_entry = get_locked_dep(
+            project,
+            dep_dict,
+            pipfile,
+            current_entry,
+            marker_environment=marker_environment
+            if isinstance(dep, LockedRequirement)
+            else None,
+        )
 
         # If the current dependency doesn't exist in the lockfile, add it
         if dep_name not in lockfile_section:
@@ -127,8 +287,9 @@ def prepare_lockfile(
             if not isinstance(current_entry, dict):
                 lockfile_section[dep_name] = lockfile_entry[dep_name]
             else:
-                # If the current entry is a dict, merge the new details
-                lockfile_section[dep_name].update(lockfile_entry[dep_name])
+                # Transitive evidence must come from this resolution.
+                current_entry.pop("transitive", None)
+                current_entry.update(lockfile_entry[dep_name])
                 lockfile_section[dep_name] = translate_markers(lockfile_section[dep_name])
     return lockfile_section
 

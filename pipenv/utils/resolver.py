@@ -1193,27 +1193,35 @@ class Resolver:
         T_F.3.
         """
         results: dict[str, dict[str, Any]] = {}
+        active_transitives = set()
+        skipped_names = {canonicalize_name(name) for name in self.skipped}
+        pipfile_entries = {
+            canonicalize_name(name): entry for name, entry in self.pipfile_entries.items()
+        }
 
         # Handle resolved packages
         for ireq in self.resolved_tree:
-            if pep423_name(ireq.name) in self.skipped:
-                continue
-
+            name = pep423_name(ireq.name)
+            key = canonicalize_name(ireq.name)
             collected_hashes = self.hashes.get(ireq, set())
             if collected_hashes:
                 collected_hashes = sorted(collected_hashes)
 
-            name = pep423_name(ireq.name)
-            pipfile_entry = (
-                self.pipfile_entries.get(ireq.name)
-                or self.pipfile_entries.get(name)
-                or {}
-            )
+            pipfile_entry = pipfile_entries.get(key, {})
+            markers_lookup = self.markers_lookup
+            if key in skipped_names:
+                if isinstance(pipfile_entry, dict) and pipfile_entry.get("skip_resolver"):
+                    continue
+                # This direct requirement was inactive, but the resolver found
+                # the package through an active dependency. Keep its markers.
+                active_transitives.add(key)
+                pipfile_entry = {}
+                markers_lookup = {}
             try:
                 locked = LockedRequirement.from_install_requirement(
                     ireq,
                     sources_lookup=self.index_lookup,
-                    markers_lookup=self.markers_lookup,
+                    markers_lookup=markers_lookup,
                     pipfile_entry=pipfile_entry
                     if isinstance(pipfile_entry, dict)
                     else None,
@@ -1236,6 +1244,8 @@ class Resolver:
 
         # Handle skipped packages
         for req_name in self.skipped:
+            if canonicalize_name(req_name) in active_transitives:
+                continue
             install_req = self.install_reqs[req_name]
             pipfile_entry = self.pipfile_entries.get(req_name, {})
 

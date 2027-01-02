@@ -1088,7 +1088,7 @@ EXCLUDED = "markers = \"sys_platform == 'other'\""
         ('app = "*"\nshared = "*"', 'app = "*"\nshared = "==2.0"'),
         (f'shared = {{version = "*", {EXCLUDED}}}', 'shared = "==2.0"'),
         ('shared = "==1.0"', f'shared = {{version = "==2.0", {EXCLUDED}}}'),
-        (f'tool = "*"\nshared = {{version = "==2.0", {EXCLUDED}}}', None),
+        (f'tool = "*"\nshared = {{version = ">=1", {EXCLUDED}}}', None),
     ],
     ids=[
         "url-of-another-package",

@@ -1065,7 +1065,7 @@ def test_locked_entries_do_not_keep_the_lock_out_of_date(
 
 
 @both_commands
-def test_dev_entry_replaced_by_default_does_not_keep_the_lock_out_of_date(
+def test_inactive_dev_entry_overwritten_by_default_keeps_the_lock_stale(
     project, resolve, tmp_path, run
 ):
     pipfile = tmp_path / "Pipfile"
@@ -1084,7 +1084,7 @@ six = {version = "==9", markers = "sys_platform == 'none'"}
     run(Project(chdir=False), packages=["idna"])
 
     project = Project(chdir=False)
-    assert project.lockfile.hash() == project.pipfile.calculate_hash()
+    assert project.lockfile.hash() == "stale"
 
 
 @pytest.mark.parametrize(

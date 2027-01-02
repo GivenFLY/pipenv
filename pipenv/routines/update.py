@@ -46,6 +46,7 @@ from pipenv.utils.dependencies import (
     translate_markers,
 )
 from pipenv.utils.dependency_tree import graph_command
+from pipenv.utils.locking import transitive_pin_fingerprint, unpack_transitive_pins
 from pipenv.utils.manifest_edits import EditRefusedError, upgrade_requirement
 from pipenv.utils.processes import run_command, subprocess_run
 from pipenv.utils.project import ensure_project
@@ -502,12 +503,23 @@ def get_outdated_default_pins(project, lockfile):
     return sorted(names)
 
 
+def _is_required_by_another_package(project, entries, entry, pin):
+    """Whether this pin was reached through an active dependency in this category."""
+    fingerprint = pin.get("transitive")
+    if not isinstance(fingerprint, str) or not _is_excluded_by_marker(project, entry):
+        return False
+    return fingerprint == transitive_pin_fingerprint(
+        entries
+    ) and not _is_excluded_by_marker(project, pin)
+
+
 def get_retained_default_pins(project, lockfile):
     """The constraints for other categories while "default" stays as it is locked.
 
-    A resolved transitive dependency can inherit the marker of an inactive
-    direct requirement. Keep its artifact pin when both markers exclude it.
-    A skipped specifier without artifacts still falls back to the Pipfile.
+    A package can be required by another one although its own marker excludes it.
+    Its pin is then active, or has the same marker in an older lock. Keep both.
+    An outdated pin, or a skipped specifier without artifacts, falls back to the
+    Pipfile.
     """
     packages = project.pipfile.packages
     entries = {canonicalize_name(name): entry for name, entry in packages.items()}
@@ -517,7 +529,8 @@ def get_retained_default_pins(project, lockfile):
         if entry is not None:
             entry_excluded = _is_excluded_by_marker(project, entry)
             pin_excluded = _is_excluded_by_marker(project, pin)
-            if entry_excluded != pin_excluded:
+            required = _is_required_by_another_package(project, packages, entry, pin)
+            if entry_excluded != pin_excluded and not required:
                 continue
             if pin_excluded and not pin.get("hashes"):
                 continue
@@ -596,15 +609,21 @@ def _get_unlocked_entries(project, entries, locked, *, default, resolved=None):
         key = canonicalize_name(name)
         is_table = isinstance(entry, Mapping)
         if isinstance(locked.get(key), Mapping):
+            pin = locked[key]
+            entry_excluded = _is_excluded_by_marker(project, entry)
+            if entry_excluded and not _is_excluded_by_marker(project, pin):
+                if not _is_required_by_another_package(project, entries, entry, pin):
+                    names.add(name)
+                continue
             specifier = entry.get("version") if is_table else entry
-            locked_version = locked[key].get("version")
+            locked_version = pin.get("version")
             resolved_pin = resolved.get(key) or {}
-            is_default_pin = locked[key] == default.get(key)
+            is_default_pin = pin == default.get(key)
             if (
                 isinstance(specifier, str)
                 and isinstance(locked_version, str)
                 and _contradicts_specifier(specifier, locked_version)
-                and not (is_default_pin and _is_excluded_by_marker(project, entry))
+                and not (is_default_pin and entry_excluded)
             ):
                 names.add(name)
             elif (
@@ -707,10 +726,11 @@ def get_stale_names(project, lockfile, locked_sections, *, manifest_changed):
             for name, pin in locked.items()
             if isinstance(pin, Mapping)
         }
-        if "default" in locked_sections:
+        if "default" in locked_sections and pins.keys() & default.keys():
+            active_default, active_pins = _get_active_pins(project, default, pins)
             names.update(
                 name
-                for name in pins.keys() & default.keys()
+                for name in active_pins.keys() & active_default.keys()
                 if pins[name].get("version") != default[name].get("version")
                 and not disjoint_platforms(default[name], pins[name])
             )
@@ -721,7 +741,9 @@ def get_stale_names(project, lockfile, locked_sections, *, manifest_changed):
         names |= _get_unlocked_entries(project, entries, locked, default=replaced)
         for name, entry in entries.items():
             pin = pins.get(canonicalize_name(name))
-            if pin is None:
+            if pin is None or _is_required_by_another_package(
+                project, entries, entry, pin
+            ):
                 continue
             if isinstance(entry, Mapping):
                 requested_extras = set(entry.get("extras", ()))
@@ -1242,6 +1264,45 @@ def _follow_default_pins(project, default, pins):
     return {**pins, **followed}
 
 
+def _keep_unnamed_pins_for_other_platforms(project, packages, old, result, skip):
+    """Keep the locked version of each package that the user did not name.
+
+    This is for direct dependencies that a marker excludes here. The resolver does
+    not see them, so a preference for their locked version has no effect.
+    """
+    specs = {canonicalize_name(name): spec for name, spec in packages.items()}
+    old = {canonicalize_name(name): pin for name, pin in old.items()}
+    new = {canonicalize_name(name): pin for name, pin in result.items()}
+    changed = {
+        name
+        for name in (old.keys() & new.keys()) - skip
+        if new[name].get("markers")
+        and new[name].get("version") != old[name].get("version")
+    }
+    if not changed:
+        return result  # Finding the active pins starts another Python.
+    active_old, active_new = _get_active_pins(project, old, new)
+    changed -= active_old.keys() | active_new.keys()
+    kept = dict(result)
+    for name, entry in result.items():
+        key = canonicalize_name(name)
+        if key not in changed:
+            continue
+        pin = old[key]
+        spec = specs.get(key)
+        specifier = spec.get("version") if isinstance(spec, Mapping) else spec
+        if (
+            pin.get("hashes")
+            and is_exact_version(pin.get("version"))
+            and entry.get("version")
+            and entry.get("index") == pin.get("index")
+            and isinstance(specifier, str)
+            and not _contradicts_specifier(specifier, pin["version"])
+        ):
+            kept[name] = {**entry, "version": pin["version"], "hashes": pin["hashes"]}
+    return kept
+
+
 def _keep_pins_for_other_platforms(project, old, new):
     """Keep what a section, which the user did not name, has for other platforms.
 
@@ -1411,11 +1472,18 @@ def _resolve_and_update_lockfile(
         result = _retain_pins(
             resolve, complete_packages, full_lock_resolution, fixed, preferred
         )
-        final = {canonicalize_name(k): v for k, v in result.items() if v}
-        if not requested_packages[pipfile_category]:
-            result = _keep_pins_for_other_platforms(project, lockfile[category], result)
-            final = {canonicalize_name(k): v for k, v in result.items() if v}
         explicit = _get_explicit_names(package_args, requested_packages[pipfile_category])
+        if requested_packages[pipfile_category]:
+            result = _keep_unnamed_pins_for_other_platforms(
+                project,
+                complete_packages,
+                lockfile[category],
+                result,
+                explicit | requested | set(map(canonicalize_name, edited)),
+            )
+        else:
+            result = _keep_pins_for_other_platforms(project, lockfile[category], result)
+        final = {canonicalize_name(k): v for k, v in result.items() if v}
         others = old.keys() - explicit
         changed = sorted(
             name
@@ -1439,8 +1507,19 @@ def _resolve_and_update_lockfile(
 
     for name, entry in full_lock_resolution.items():
         key = canonicalize_name(name)
-        if key in requested and entry:
-            lockfile.setdefault(category, {})[locked.get(key, name)] = entry
+        if not entry:
+            continue
+        retained = old.get(key, {})
+        if key not in requested:
+            if not entry.get("transitive") or (
+                entry.get("version") != retained.get("version")
+                or set(entry.get("hashes", ())) != set(retained.get("hashes", ()))
+            ):
+                continue
+            index = project.sources.get_default_index()["name"]
+            if (entry.get("index") or index) != (retained.get("index") or index):
+                continue
+        lockfile.setdefault(category, {})[locked.get(key, name)] = entry
 
     return full_lock_resolution
 
@@ -1623,7 +1702,7 @@ def upgrade(
     )
     manifest_path = Path(project.pipfile.location) if pyproject_backed else None
 
-    lockfile = project.lockfile.as_dict()
+    lockfile = unpack_transitive_pins(project.lockfile.as_dict())
     # Store the original lockfile for comparison later
     original_lockfile = {
         k: v.copy() if isinstance(v, dict) else v for k, v in lockfile.items()
@@ -1883,7 +1962,7 @@ def upgrade(
             elif category != "default" and lockfile.get(category):
                 lockfile[category].update(
                     overwrite_with_default(
-                        lockfile.get("default", {}), lockfile[category]
+                        lockfile.get("default", {}), lockfile[category], project=project
                     )
                 )
         if pyproject_backed and "default" in categories and project.settings.use_pylock:
