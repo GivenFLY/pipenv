@@ -258,18 +258,7 @@ class PylockFile:
         pipfile_hash = meta.get("hash", {}).get("sha256")
         if pipfile_hash:
             tool_metadata["pipfile_hash"] = pipfile_hash
-        transitive_pins = {}
-        for section in category_groups:
-            evidence = {
-                canonicalize_name(name): {
-                    "version": pin["version"],
-                    "fingerprint": pin["transitive"],
-                }
-                for name, pin in lockfile_data.get(section, {}).items()
-                if isinstance(pin, dict) and pin.get("transitive") and pin.get("version")
-            }
-            if evidence:
-                transitive_pins[section] = evidence
+        transitive_pins = meta.get("transitive_pins")
         if transitive_pins:
             tool_metadata["transitive_pins"] = transitive_pins
         pylock_data["tool"] = {"pipenv": tool_metadata}
@@ -1414,6 +1403,10 @@ class PylockFile:
             "develop": {},
         }
 
+        transitive_pins = self._pipenv_tool.get("transitive_pins")
+        if isinstance(transitive_pins, dict):
+            lockfile["_meta"]["transitive_pins"] = copy.deepcopy(transitive_pins)
+
         # Add Python version requirement if present
         if self.requires_python:
             lockfile["_meta"]["requires"].update(
@@ -1442,11 +1435,6 @@ class PylockFile:
                 category: category_groups.get(category, set()) for category in categories
             }
 
-        transitive_pins = (
-            self._pipenv_tool.get("transitive_pins", {}) if whole_lock else {}
-        )
-        if not isinstance(transitive_pins, dict):
-            transitive_pins = {}
         selected_indexes = set()
         for category, groups in category_groups.items():
             lockfile[category] = {}
@@ -1459,15 +1447,6 @@ class PylockFile:
                 if index_name is not None:
                     entry["index"] = index_name
                     selected_indexes.add(index_name)
-                evidence = transitive_pins.get(category, {})
-                if isinstance(evidence, dict):
-                    pin = evidence.get(canonicalize_name(package["name"]))
-                    if (
-                        isinstance(pin, dict)
-                        and pin.get("version") == entry.get("version")
-                        and isinstance(pin.get("fingerprint"), str)
-                    ):
-                        entry["transitive"] = pin["fingerprint"]
                 lockfile[category][package["name"]] = entry
 
         if whole_lock and self.extras:
@@ -2366,7 +2345,7 @@ def _same_locked_package(default_data, develop_data, get_index_url) -> bool:
     """
     if not isinstance(default_data, dict) or not isinstance(develop_data, dict):
         return False
-    ignored = {"markers", "extras", "no_binary", "pip_args", "transitive"}
+    ignored = {"markers", "extras", "no_binary", "pip_args"}
 
     def get_artifact(data):
         artifact = {key: value for key, value in data.items() if key not in ignored}

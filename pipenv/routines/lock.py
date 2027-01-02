@@ -14,6 +14,7 @@ from pipenv.utils.dependencies import (
     filter_disjoint_platform_constraints,
     get_pipfile_category_using_lockfile_section,
 )
+from pipenv.utils.locking import pack_transitive_pins, unpack_transitive_pins
 from pipenv.utils.project_formats import combine_default_and_extras
 
 
@@ -576,7 +577,9 @@ def do_lock(project, ctx: RoutineContext):
             lockfile_categories.insert(0, "default")
     manifest_changed = project.lockfile.hash() != project.pipfile.calculate_hash()
     # Create the lockfile.
-    lockfile = project.lockfile.as_dict(categories=lockfile_categories)
+    lockfile = unpack_transitive_pins(
+        project.lockfile.as_dict(categories=lockfile_categories)
+    )
     for category in lockfile_categories:
         for k, v in lockfile.get(category, {}).copy().items():
             if not hasattr(v, "keys"):
@@ -791,7 +794,7 @@ def do_lock(project, ctx: RoutineContext):
                 style="bold",
             )
     else:
-        return lockfile
+        return pack_transitive_pins(lockfile)
     return None
 
 

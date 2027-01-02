@@ -59,7 +59,11 @@ from tempfile import TemporaryDirectory
 from pipenv.utils import err, pipfile_models
 from pipenv.utils.dependencies import get_canonical_names
 from pipenv.utils.exceptions import LockfileCorruptException
-from pipenv.utils.locking import atomic_open_for_write, resolve_write_target
+from pipenv.utils.locking import (
+    atomic_open_for_write,
+    pack_transitive_pins,
+    resolve_write_target,
+)
 from pipenv.utils.pylock import (
     PylockError,
     PylockFile,
@@ -554,6 +558,7 @@ class Lockfile:
         # cannot reuse them (GH-6909).
         resolver_files, self._resolver_files = self._resolver_files, {}
         extras_data, self._extras_data = self._extras_data, None
+        content = pack_transitive_pins(content)
         s = project._lockfile_encoder.encode(content)
         if lock_format == "pipfile":
             target = Path(self.location)

@@ -11,7 +11,11 @@ from pipenv.patched.pip._internal.models.link import Link
 from pipenv.resolver.schema import LockedRequirement
 from pipenv.routines.update import _is_required_by_another_package
 from pipenv.utils import skipped
-from pipenv.utils.locking import transitive_pin_fingerprint
+from pipenv.utils.locking import (
+    pack_transitive_pins,
+    transitive_pin_fingerprint,
+    unpack_transitive_pins,
+)
 
 ENVIRONMENT = skipped._target_environment("3.13.1")
 ELSEWHERE = "sys_platform == 'elsewhere'"
@@ -226,6 +230,40 @@ def test_is_required_by_another_package(entry, pin, recorded, same_manifest, exp
         recorded_entries = entries if same_manifest else {"pkg": entry}
         pin = {
             **pin,
-            "transitive": transitive_pin_fingerprint(recorded_entries, ENVIRONMENT),
+            "transitive": transitive_pin_fingerprint(recorded_entries),
         }
     assert _is_required_by_another_package(project, entries, entry, pin) is expected
+
+
+def test_transitive_evidence_is_kept_out_of_the_lock_entries():
+    lockfile = {
+        "_meta": {"hash": {"sha256": "abc"}},
+        "default": {
+            "My.Pkg": {"version": "==1.0", "transitive": "fingerprint"},
+            "other": {"version": "==2.0"},
+        },
+    }
+    packed = pack_transitive_pins(lockfile)
+    assert packed["default"] == {
+        "My.Pkg": {"version": "==1.0"},
+        "other": {"version": "==2.0"},
+    }
+    evidence = {"my-pkg": {"version": "==1.0", "fingerprint": "fingerprint"}}
+    assert packed["_meta"]["transitive_pins"] == {"default": evidence}
+    # Writing a lock again that was only read, as uninstall does.
+    assert pack_transitive_pins(packed) == packed
+    assert unpack_transitive_pins(packed) == lockfile
+
+
+@pytest.mark.parametrize("pins", [{}, {"pkg": {"version": "==2.0"}}])
+def test_transitive_evidence_of_a_replaced_pin_is_dropped(pins):
+    evidence = {"pkg": {"version": "==1.0", "fingerprint": "fingerprint"}}
+    meta = {"transitive_pins": {"default": evidence}}
+    assert pack_transitive_pins({"_meta": dict(meta), "default": pins}) == {
+        "_meta": {},
+        "default": pins,
+    }
+    assert unpack_transitive_pins({"_meta": dict(meta), "default": pins}) == {
+        "_meta": {},
+        "default": pins,
+    }

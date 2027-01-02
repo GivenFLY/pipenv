@@ -1,5 +1,6 @@
 """The lock pins packages that a marker excludes on the locking platform."""
 
+import os
 import shutil
 import sys
 import tomllib
@@ -607,6 +608,61 @@ skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
         assert result.returncode == 0, result.stderr
         p.pipfile_path.write_text(manifest.replace('other = "*"', 'other = ">=1.0"'))
         result = p.pipenv(f"upgrade other --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        result = p.pipenv("verify")
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("lock_format", ["pipfile", "pylock", "both"])
+def test_lock_with_a_required_excluded_package_is_portable(
+    resolver_backend,
+    pipenv_instance_pypi,
+    local_package_server,
+    tmp_path,
+    monkeypatch,
+    lock_format,
+):
+    root, url = local_package_server
+    _add_packages(
+        root,
+        [
+            _package("skipped", "1.0"),
+            _package("parent", "1.0", requires=["skipped"]),
+            _package("consumer", "1.0"),
+        ],
+    )
+    with pipenv_instance_pypi(index_url=url) as p:
+        source = p.pipfile_path.read_text().partition("[packages]")[0]
+        manifest = f"""{source}
+[pipenv]
+lock_format = "{lock_format}"
+[packages]
+parent = "*"
+skipped = {{version = "*", markers = "sys_platform == '{OTHER}'"}}
+[dev-packages]
+consumer = "*"
+"""
+        p.pipfile_path.write_text(manifest)
+        result = p.pipenv(f"lock --resolver {resolver_backend}")
+        assert result.returncode == 0, result.stderr
+        # An install rejects lock entries with unknown keys.
+        for command in ("sync", "install --deploy", "requirements"):
+            result = p.pipenv(command)
+            assert result.returncode == 0, result.stderr
+        result = p.pipenv("run pip list")
+        assert "skipped" in result.stdout
+
+        # Lock another category on a machine with another kernel.
+        machine = tmp_path / "machine"
+        machine.mkdir()
+        (machine / "sitecustomize.py").write_text(
+            "import platform\nplatform.release = platform.version = lambda: 'other'\n"
+        )
+        monkeypatch.setenv("PYTHONPATH", str(machine), prepend=os.pathsep)
+        p.pipfile_path.write_text(
+            manifest.replace('consumer = "*"', 'consumer = ">=1.0"')
+        )
+        result = p.pipenv(f"lock --categories dev-packages --resolver {resolver_backend}")
         assert result.returncode == 0, result.stderr
         result = p.pipenv("verify")
         assert result.returncode == 0, result.stderr

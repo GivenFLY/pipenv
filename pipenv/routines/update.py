@@ -46,7 +46,7 @@ from pipenv.utils.dependencies import (
     translate_markers,
 )
 from pipenv.utils.dependency_tree import graph_command
-from pipenv.utils.locking import transitive_pin_fingerprint
+from pipenv.utils.locking import transitive_pin_fingerprint, unpack_transitive_pins
 from pipenv.utils.manifest_edits import EditRefusedError, upgrade_requirement
 from pipenv.utils.processes import run_command, subprocess_run
 from pipenv.utils.project import ensure_project
@@ -508,9 +508,8 @@ def _is_required_by_another_package(project, entries, entry, pin):
     fingerprint = pin.get("transitive")
     if not isinstance(fingerprint, str) or not _is_excluded_by_marker(project, entry):
         return False
-    environment = project.lockfile._pylock_marker_environment()
     return fingerprint == transitive_pin_fingerprint(
-        entries, environment
+        entries
     ) and not _is_excluded_by_marker(project, pin)
 
 
@@ -1703,7 +1702,7 @@ def upgrade(
     )
     manifest_path = Path(project.pipfile.location) if pyproject_backed else None
 
-    lockfile = project.lockfile.as_dict()
+    lockfile = unpack_transitive_pins(project.lockfile.as_dict())
     # Store the original lockfile for comparison later
     original_lockfile = {
         k: v.copy() if isinstance(v, dict) else v for k, v in lockfile.items()

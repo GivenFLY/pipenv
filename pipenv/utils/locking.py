@@ -15,7 +15,7 @@ from typing import Any, cast
 
 from pipenv.exceptions import ResolutionFailure
 from pipenv.patched.pip._internal.req.req_install import InstallRequirement
-from pipenv.patched.pip._vendor.packaging.markers import Marker, default_environment
+from pipenv.patched.pip._vendor.packaging.markers import Marker
 from pipenv.patched.pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
 from pipenv.patched.pip._vendor.packaging.utils import canonicalize_name
 from pipenv.patched.pip._vendor.packaging.version import InvalidVersion
@@ -51,11 +51,79 @@ def merge_markers(entry, markers):
             entry["markers"] = f"({entry['markers']}) and ({marker})"
 
 
-def transitive_pin_fingerprint(entries, environment):
-    """Identify the manifest and target in which a transitive pin was resolved."""
-    target = {**default_environment(), **(environment or {})}
-    content = json.dumps([dict(entries), target], sort_keys=True, default=str)
+def transitive_pin_fingerprint(entries):
+    """Identify the manifest category in which a transitive pin was resolved.
+
+    The lock is shared, so this must not depend on the machine that wrote it.
+    """
+    content = json.dumps(dict(entries), sort_keys=True, default=str)
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def pack_transitive_pins(lockfile):
+    """Return the lock with the evidence for transitive pins in ``_meta``.
+
+    Lock entries are installed as Pipfile entries, which reject unknown keys, also
+    in released versions of Pipenv. All of them ignore unknown keys in ``_meta``.
+    """
+    meta = dict(lockfile.get("_meta") or {})
+    recorded = meta.pop("transitive_pins", None)
+    recorded = recorded if isinstance(recorded, dict) else {}
+    packed = {}
+    transitive_pins = {}
+    for section, pins in lockfile.items():
+        if section == "_meta" or not isinstance(pins, dict):
+            packed[section] = pins
+            continue
+        known = recorded.get(section)
+        known = known if isinstance(known, dict) else {}
+        packed[section] = {}
+        evidence = {}
+        for name, pin in pins.items():
+            key = canonicalize_name(name)
+            if isinstance(pin, dict):
+                if "transitive" in pin:
+                    pin = dict(pin)
+                    item = {
+                        "version": pin.get("version"),
+                        "fingerprint": pin.pop("transitive"),
+                    }
+                else:
+                    item = known.get(key)
+                if isinstance(item, dict) and item.get("version") == pin.get("version"):
+                    evidence[key] = item
+            packed[section][name] = pin
+        if evidence:
+            transitive_pins[section] = evidence
+    if transitive_pins:
+        meta["transitive_pins"] = transitive_pins
+    if "_meta" in lockfile or meta:
+        packed["_meta"] = meta
+    return packed
+
+
+def unpack_transitive_pins(lockfile):
+    """Move the evidence from ``_meta`` to the pins, to lock some of them again.
+
+    Only for a lock that is checked and written, not for one that is installed.
+    """
+    recorded = lockfile.get("_meta", {}).pop("transitive_pins", None)
+    if not isinstance(recorded, dict):
+        return lockfile
+    for section, evidence in recorded.items():
+        pins = lockfile.get(section)
+        if not isinstance(pins, dict) or not isinstance(evidence, dict):
+            continue
+        for name, pin in pins.items():
+            item = evidence.get(canonicalize_name(name))
+            if (
+                isinstance(pin, dict)
+                and isinstance(item, dict)
+                and isinstance(item.get("fingerprint"), str)
+                and item.get("version") == pin.get("version")
+            ):
+                pin["transitive"] = item["fingerprint"]
+    return lockfile
 
 
 def _manifest_accepts_index_pin(dep, name, pipfile_entry):
@@ -127,7 +195,7 @@ def get_locked_dep(
                                         f"({resolved_marker}) or ({manifest_marker})"
                                     )
                                 transitive_fingerprint = transitive_pin_fingerprint(
-                                    pipfile_section, environment
+                                    pipfile_section
                                 )
                             is_top_level = False
                             break
