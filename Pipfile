@@ -4,6 +4,14 @@ verify_ssl = true
 name = "pypi"
 
 [dev-packages]
+# Lock on Python 3.13+ for Sphinx. Pin the dependencies that the resolver
+# skips there for jaraco.context, keyring and pypiserver on Python 3.11.
+backports-tarfile = {version = "==1.2.0", markers = "python_version < '3.12'"}
+importlib-metadata = {version = "==10.2.0", markers = "python_version < '3.12'"}
+importlib-resources = {version = "==7.1.0", markers = "python_version < '3.12'"}
+# importlib-metadata also needs these on Python 3.11.
+zipp = {version = "==4.1.2", markers = "python_version < '3.12'"}
+lazy-importer = {version = "==0.1.0", markers = "python_version < '3.12'"}
 urllib3 = ">=2.8.0"
 requests = ">=2.34.2"
 # Twine needs these on every supported Python, independently of Sphinx.
@@ -16,10 +24,14 @@ sphinxcontrib-spelling = {version = "==7.*", markers = "python_version >= '3.13'
 click = "==8.0.3"
 stdeb = {version="*", sys_platform = "== 'linux'"}
 pre-commit = "==4.6.0"
-atomicwrites = {version = "*", sys_platform = "== 'win32'"}
 pytest-cov = "==4.*"
 typing-extensions = "==4.*"
-waitress = {version = "3.*", sys_platform = "== 'win32'"}
+# Keep exact pins for Windows when locking on Linux, including the
+# dependencies of Click, pytest, Sphinx, build and keyring.
+atomicwrites = {version = "==1.4.1", markers = "sys_platform == 'win32'"}
+colorama = {version = "==0.4.6", markers = "sys_platform == 'win32'"}
+pywin32-ctypes = {version = "==0.2.3", markers = "sys_platform == 'win32'"}
+waitress = {version = "==3.0.2", markers = "sys_platform == 'win32'"}
 gunicorn = {version = "27.0.*", sys_platform = "== 'linux'"}
 parse = "*"
 myst-parser = {extras = ["linkify"], version = ">=5.2", markers = "python_version >= '3.13'"}
