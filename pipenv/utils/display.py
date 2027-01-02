@@ -1,5 +1,29 @@
+import os
+import sys
+
 from pipenv.patched.pip._vendor.rich.markup import escape as rich_escape
 from pipenv.utils import console
+
+
+def print_path(path):
+    """Print a path on its own line for scripts, such as ``$(pipenv --venv)``.
+
+    Plain print, not Rich: Rich folds lines at 80 columns when stdout is not a
+    terminal, which would split a long path. On Windows, a piped or redirected
+    stdout uses the ANSI code page (e.g. cp1252), which cannot encode every
+    path; such a path is written as UTF-8 instead of raising UnicodeEncodeError.
+    """
+    line = f"{path}\n"
+    try:
+        sys.stdout.write(line)
+    except UnicodeEncodeError:
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            raise
+        sys.stdout.flush()
+        # The text layer would have written "\n" as os.linesep ("\r\n" on Windows).
+        buffer.write(f"{path}{os.linesep}".encode())
+        buffer.flush()
 
 
 def print_help(parser):

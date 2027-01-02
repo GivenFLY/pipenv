@@ -12,6 +12,7 @@ from pipenv.patched.pip._vendor.rich.markup import escape as rich_escape
 from pipenv.utils import Confirm, console, err
 from pipenv.utils.benchmark_events import annotate, traced
 from pipenv.utils.dependencies import python_version
+from pipenv.utils.display import print_path
 from pipenv.utils.environment import ensure_environment
 from pipenv.utils.fileutils import create_tracked_tempdir
 from pipenv.utils.processes import subprocess_run
@@ -887,9 +888,7 @@ def do_where(project, virtualenv=False, bare=True):
                 "Considering this to be the project home."
             )
         else:
-            # Plain print: Rich folds lines at 80 columns when stdout is not a
-            # terminal, which would split a long path in `$(pipenv --where)`.
-            print(project.pipfile.project_directory)
+            print_path(project.pipfile.project_directory)
     else:
         location = project.venv_locator.location
         if not bare:
@@ -898,7 +897,7 @@ def do_where(project, virtualenv=False, bare=True):
             err.print(f"[green]Virtualenv location: {rich_escape(str(location))}[/green]")
             err.width = _width
         else:
-            print(location)
+            print_path(location)
 
 
 def inline_activate_virtual_environment(project):
