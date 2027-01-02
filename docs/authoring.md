@@ -73,7 +73,7 @@ my-service/
   non-alphanumerics collapsed to `_`, leading/trailing `_` stripped, must be
   a valid Python identifier and not a keyword). Override it with
   `--import-name`. The derived mapping is printed before anything is written:
-  `my-library → my_library`. Applications have no import name
+  `my-library -> my_library`. Applications have no import name
   (`--import-name` is rejected with `--app`).
 - `--requires-python SPEC` sets `requires-python` (default `>=3.11`).
   The specifier must be valid according to [PEP 440](https://peps.python.org/pep-0440/)

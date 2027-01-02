@@ -1,3 +1,4 @@
+import io
 import sys
 
 import pytest
@@ -333,6 +334,25 @@ def test_cli_validate_exits_nonzero_and_lists_every_problem(
     output = captured.out + captured.err
     assert "packages[0] (indexed): packages with an index" in output
     assert "packages[1] (git-demo): vcs.commit-id is required" in output
+
+
+def test_cli_validate_accepts_valid_lock_with_cp1252_stdout(tmp_path, monkeypatch):
+    from pipenv.cli.command import cli
+
+    # On Windows, piped or redirected stdout uses the code page, e.g. cp1252.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["pipenv", "pylock", "--validate"])
+    (tmp_path / "Pipfile").write_text("[packages]\n")
+    (tmp_path / "pylock.toml").write_text(
+        "lock-version = '1.0'\ncreated-by = 'test-tool'\npackages = []\n"
+    )
+
+    cli()
+
+    stdout.flush()
+    assert "Valid pylock.toml" in stdout.buffer.getvalue().decode("cp1252")
 
 
 def test_validate_rejects_non_string_requires_python(tmp_path):

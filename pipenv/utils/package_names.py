@@ -140,4 +140,4 @@ def validate_import_name(name):
 
 def format_name_mapping(dist, import_name):
     """Render the ``dist -> import_name`` mapping for display."""
-    return f"{dist} → {import_name}"
+    return f"{dist} -> {import_name}"

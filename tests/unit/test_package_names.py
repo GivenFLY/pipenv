@@ -222,10 +222,10 @@ class TestRoundTrip:
 
 
 class TestFormatNameMapping:
-    def test_mapping_uses_unicode_arrow(self):
+    def test_mapping_uses_ascii_arrow(self):
         assert (
-            format_name_mapping("my-library", "my_library") == "my-library → my_library"
+            format_name_mapping("my-library", "my_library") == "my-library -> my_library"
         )
 
     def test_mapping_passthrough(self):
-        assert format_name_mapping("requests", "requests") == "requests → requests"
+        assert format_name_mapping("requests", "requests") == "requests -> requests"
